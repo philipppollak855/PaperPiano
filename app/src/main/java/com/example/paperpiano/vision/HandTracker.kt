@@ -10,6 +10,8 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarker
 import com.google.mediapipe.tasks.vision.handlandmarker.HandLandmarkerResult
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.PI
+import kotlin.math.acos
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -20,19 +22,20 @@ data class FingertipPoint(
     val zDepth: Float,
     val knuckleDip: Float = 0f,     // 3D palm-plane + depth press metric (scale-normalized)
     val isolatedDip: Float = 0f,    // Peer-isolated finger press (cancels global hand bob!)
+    val jointBendDeg: Float = 0f,   // True 3D PIP/DIP joint articulation angle in degrees (lighting & Z-noise invariant)
+    val isolatedBendDeg: Float = 0f,// Peer-isolated joint bend change
     val dipXNorm: Float = xNorm,    // DIP joint X (for directional shadow-gap sampling ahead of fingertip)
     val dipYNorm: Float = yNorm,    // DIP joint Y
-    val shadowContact: Float = 0f,  // 0..1 zero-gap shadow-contact score measured on paper
+    val shadowContact: Float = 0f,  // 0..1 combined reference-diff + zero-gap shadow-contact score
+    val pressScore: Float = 0f,     // 0..1 live press meter shown right on each fingertip in HUD
+    val isPressed: Boolean = false, // True while this finger is actively holding a key
     val timestampMs: Long,
 )
 
 /**
- * Modul C: Ultra-schneller, absturzsicherer MediaPipe HandLandmarker mit 3D-Handflächen-Referenz
- * - Strikte monotone Timestamps (SystemClock.uptimeMillis) + In-Flight-Gate + CPU-Fallback
- * - Berechnet eine 3D-Handflächen-Ebene (Handgelenk 0, Zeigefinger-MCP 5, Kleinfinger-MCP 17),
- *   sodass globale Hand-Auf/Ab-Bewegungen herausgerechnet werden und isolierte Einzelfinger-Anschläge
- *   sauber von ruhenden Nachbarfingern getrennt werden!
- * - Liefert zusätzlich DIP->Tip-Richtung für die Schatten-Spalt-Prüfung direkt vor jeder Fingerkuppe
+ * Modul C: Ultra-schneller MediaPipe HandLandmarker mit 3D-Handflächen-Referenz & echten 3D-Gelenkwinkeln
+ * - Berechnet neben der 3D-Handflächen-Tiefe die echten PIP/DIP-Beugewinkel in Grad (unabhängig von Licht/Z-Rauschen)
+ * - Strikte monotone Timestamps + In-Flight-Gate + automatischer CPU-Fallback
  */
 class HandTracker(
     context: Context,
@@ -116,7 +119,6 @@ class HandTracker(
         if (isClosed || bitmap.isRecycled) return
         val nowMono = SystemClock.uptimeMillis()
 
-        // Drop frame if MediaPipe is still processing the previous one (300ms safety guard)
         if (!inFlight.compareAndSet(false, true)) {
             if (nowMono - lastSentTimestampMs < 300L) return
         }
@@ -137,6 +139,17 @@ class HandTracker(
             inFlight.set(false)
             if (usingGpu) fallbackToCpu()
         }
+    }
+
+    private fun angleBetweenDeg(
+        ax: Float, ay: Float, az: Float,
+        bx: Float, by: Float, bz: Float,
+    ): Float {
+        val la = sqrt(ax * ax + ay * ay + az * az)
+        val lb = sqrt(bx * bx + by * by + bz * bz)
+        if (la < 1e-4f || lb < 1e-4f) return 0f
+        val cosTheta = ((ax * bx + ay * by + az * bz) / (la * lb)).coerceIn(-1f, 1f)
+        return (acos(cosTheta) * (180f / PI.toFloat()))
     }
 
     private fun handleResult(result: HandLandmarkerResult) {
@@ -192,8 +205,8 @@ class HandTracker(
                 nz = 1f
             }
 
-            // First pass: compute palm-relative raw dip for all 5 fingers of this hand
             val rawDips = FloatArray(5)
+            val bendDegs = FloatArray(5)
             val padXs = FloatArray(5)
             val padYs = FloatArray(5)
             val dipXs = FloatArray(5)
@@ -212,7 +225,17 @@ class HandTracker(
                 dipYs[localIdx] = dipJoint.y().coerceIn(0f, 1f)
                 zDepths[localIdx] = tip.z()
 
-                // Vector from finger's own knuckle (MCP) to tip projected onto table-facing palm normal
+                // True 3D PIP & DIP joint articulation angles (in degrees, 0° = straight, 90° = bent)
+                val pipBend = angleBetweenDeg(
+                    pipJoint.x() - mcpJoint.x(), pipJoint.y() - mcpJoint.y(), (pipJoint.z() - mcpJoint.z()) * 0.7f,
+                    dipJoint.x() - pipJoint.x(), dipJoint.y() - pipJoint.y(), (dipJoint.z() - pipJoint.z()) * 0.7f,
+                )
+                val dipBend = angleBetweenDeg(
+                    dipJoint.x() - pipJoint.x(), dipJoint.y() - pipJoint.y(), (dipJoint.z() - pipJoint.z()) * 0.7f,
+                    tip.x() - dipJoint.x(), tip.y() - dipJoint.y(), (tip.z() - dipJoint.z()) * 0.7f,
+                )
+                bendDegs[localIdx] = (pipBend * 0.60f + dipBend * 0.40f).coerceIn(0f, 140f)
+
                 val dx = tip.x() - mcpJoint.x()
                 val dy = tip.y() - mcpJoint.y()
                 val dz = tip.z() - mcpJoint.z()
@@ -227,13 +250,12 @@ class HandTracker(
                 rawDips[localIdx] = planeDip * 0.45f + zPush * 0.25f + yDrop * 0.20f + curl * 0.20f
             }
 
-            // Second pass: subtract 68% of THIS hand's median finger dip so whole-hand bob cancels out!
-            val sortedDips = rawDips.sortedArray()
-            val handMedianDip = sortedDips[2]
+            val handMedianDip = rawDips.sortedArray()[2]
+            val handMedianBend = bendDegs.sortedArray()[2]
 
             for (localIdx in 0..4) {
                 val rawDip = rawDips[localIdx]
-                val isolatedDip = rawDip - handMedianDip * 0.68f
+                val bend = bendDegs[localIdx]
                 tips.add(
                     FingertipPoint(
                         fingerId = handSlot * 5 + localIdx,
@@ -241,7 +263,9 @@ class HandTracker(
                         yNorm = padYs[localIdx],
                         zDepth = zDepths[localIdx],
                         knuckleDip = rawDip,
-                        isolatedDip = isolatedDip,
+                        isolatedDip = rawDip - handMedianDip * 0.68f,
+                        jointBendDeg = bend,
+                        isolatedBendDeg = bend - handMedianBend * 0.65f,
                         dipXNorm = dipXs[localIdx],
                         dipYNorm = dipYs[localIdx],
                         timestampMs = ts,

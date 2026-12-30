@@ -21,7 +21,9 @@ data class FingerKeyboardSample(
     val z: Float,
     val knuckleDip: Float = 0f,
     val isolatedDip: Float = knuckleDip,
-    val shadowContact: Float = 0f, // 0..1: 1.0 = zero paper gap between fingertip and cast shadow
+    val jointBendDeg: Float = 0f,
+    val isolatedBendDeg: Float = 0f,
+    val shadowContact: Float = 0f, // 0..1 combined reference-diff + directional shadow-gap score
     val timestampMs: Long,
 )
 
@@ -29,6 +31,13 @@ sealed interface NoteEvent {
     data class NoteOn(val midi: Int, val velocity: Float) : NoteEvent
     data class NoteOff(val midi: Int) : NoteEvent
 }
+
+data class FrameProcessResult(
+    val events: List<NoteEvent>,
+    val consumedMicTap: Boolean,
+    val pressScores: Map<Int, Float>,
+    val pressedFingerIds: Set<Int>,
+)
 
 /**
  * Adaptive One-Euro low-pass filter: rock-solid at rest, near-zero latency (<10ms) on rapid key strikes.
@@ -68,15 +77,16 @@ private class OneEuroFilter1D(
 }
 
 /**
- * Modul B & C: Schnelles & mehrfinger-präzises 61-Tasten-Mapping (C2=36..C7=96)
- * 1) One-Euro-Filter: wackelfrei im Ruhezustand, nahezu 0 ms Verzögerung beim Anschlag
- * 2) 3D-Handflächen-Isolation: trennt aktiv gedrückte Finger von mitbewegten Nachbarfingern
- * 3) Hard-Stop-Detektor: erkennt den schlagartigen 1-Frame-Abbrems-Peak beim Tischaufprall
- * 4) Zeitgenaue Mikrofon-Synchronisation (±40 ms): koppelt Tisch-Klopfen exakt an den/die Finger mit Hard-Stop
- * 5) Schatten-Spalt-Kontakt + Intra-Hand-Dominanzfilter: präzise Einzelnoten UND 2–6-stimmige Akkorde
+ * Modul B & C: Eigenständige optische 61-Tasten-Erkennung (funktioniert komplett OHNE Klopfgeräusch!)
+ * Kombiniert alle 5 physikalischen Signale zu einem transparenten Live-PressScore (0..1) pro Finger:
+ * 1) 2-Sekunden-Papier-Kalibrierung (gelernte Tischoberfläche pro Finger für deine exakte Kamera-Position)
+ * 2) Echte 3D-Gelenkwinkel-Änderung (PIP/DIP-Knick in Grad — immun gegen Z-Rauschen & Lichtwechsel)
+ * 3) Referenzbild-Differenz + gerichteter Schatten-Spalt (mit optionaler Handy-LED messerscharf)
+ * 4) Reibungs-Lock (Finger „klebt“ mit 0 Drift auf Papier) + Hard-Stop-Aufprall + Flachwinkel-Y-Boost
+ * 5) Entkoppeltes Mikrofon: rein optionaler Velocity-Booster & Grenzfall-Helfer, niemals Pflicht!
  */
 class KeyboardMapper(
-    private val debounceMs: Long = 42L,
+    private val debounceMs: Long = 45L,
     private val maxPolyphony: Int = 10,
 ) {
     private val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -95,23 +105,51 @@ class KeyboardMapper(
     private val whiteKeys = keys.filter { !it.isBlack }
     private val blackKeys = keys.filter { it.isBlack }
 
+    private data class PaperTouchCalibration(
+        val touchDip: Float,
+        val touchBendDeg: Float,
+        val touchShadow: Float,
+    )
+
+    private val calibratedByFinger = HashMap<Int, PaperTouchCalibration>()
+    private var globalCalibration: PaperTouchCalibration? = null
+
+    @Volatile
+    var isPaperCalibrated: Boolean = false
+        private set
+
+    @Volatile
+    var cameraTiltDeg: Float = 75f
+
+    @Volatile
+    var sensitivity: Float = 0.55f
+
+    @Volatile
+    var micTriggerEnabled: Boolean = true
+
     private data class FingerState(
         val uFilter: OneEuroFilter1D,
         val vFilter: OneEuroFilter1D,
         val rawDipFilter: OneEuroFilter1D,
         val isoDipFilter: OneEuroFilter1D,
+        val bendFilter: OneEuroFilter1D,
         var smoothU: Float,
         var smoothV: Float,
         var smoothRawDip: Float,
         var smoothIsoDip: Float,
+        var smoothBendDeg: Float,
         var baselineRawDip: Float,
         var baselineIsoDip: Float,
+        var baselineBendDeg: Float,
         var lastRawDip: Float,
         var lastIsoDip: Float,
+        var lastBendDeg: Float,
         var lastRawVel: Float,
         var lastIsoVel: Float,
         var recentPeakDownVel: Float,
         var recentPeakDownMs: Long,
+        var recentMoveSpeed: Float,
+        var frictionPinFrames: Int,
         var hardStopScore: Float,
         var hardStopTimeMs: Long,
         var smoothShadow: Float,
@@ -122,9 +160,9 @@ class KeyboardMapper(
         var activeMidi: Int?,
         var lastTriggerMs: Long,
         var holdStartMs: Long,
+        var pressScoreAnchor: Float,
         var pressShadowAnchor: Float,
         var pressDipAnchor: Float,
-        var touchHoldFrames: Int,
         var releaseGraceFrames: Int,
         var missingSinceMs: Long,
     )
@@ -132,22 +170,57 @@ class KeyboardMapper(
     private val states = HashMap<Int, FingerState>()
     private val heldFingersByMidi = HashMap<Int, MutableSet<Int>>()
 
-    @Volatile
-    var sensitivity: Float = 0.55f
-
-    @Volatile
-    var micTriggerEnabled: Boolean = true
-
     companion object {
         private const val KEY_EDGE_HYSTERESIS_U = 0.0065f
         private const val KEY_EDGE_HYSTERESIS_V = 0.045f
-        private const val MIN_NOTE_HOLD_MS = 35L
+        private const val MIN_NOTE_HOLD_MS = 38L
         private const val MISSING_FINGER_GRACE_MS = 120L
         private const val RELEASE_CONFIRM_FRAMES = 2
         private const val HARD_STOP_SYNC_WINDOW_MS = 45L
     }
 
     fun midiToName(midi: Int): String = "${noteNames[midi % 12]}${(midi / 12) - 1}"
+
+    /** Learns exact per-finger touch geometry from a 2-second resting-on-paper calibration capture. */
+    fun applyPaperCalibration(samples: List<FingerKeyboardSample>): Boolean {
+        if (samples.size < 8) return false
+        calibratedByFinger.clear()
+
+        val grouped = samples.groupBy { it.fingerId }
+        val allDips = ArrayList<Float>(samples.size)
+        val allBends = ArrayList<Float>(samples.size)
+        val allShadows = ArrayList<Float>(samples.size)
+
+        for ((fid, list) in grouped) {
+            if (list.size < 3) continue
+            val medDip = median(list.map { it.isolatedDip })
+            val medBend = median(list.map { it.jointBendDeg })
+            val medShadow = median(list.map { it.shadowContact })
+            calibratedByFinger[fid] = PaperTouchCalibration(medDip, medBend, medShadow)
+            allDips.add(medDip)
+            allBends.add(medBend)
+            allShadows.add(medShadow)
+        }
+        if (allDips.isEmpty()) return false
+        globalCalibration = PaperTouchCalibration(
+            touchDip = median(allDips),
+            touchBendDeg = median(allBends),
+            touchShadow = median(allShadows),
+        )
+        isPaperCalibrated = true
+        return true
+    }
+
+    fun clearPaperCalibration() {
+        calibratedByFinger.clear()
+        globalCalibration = null
+        isPaperCalibrated = false
+    }
+
+    private fun median(values: List<Float>): Float {
+        val sorted = values.sorted()
+        return sorted[sorted.size / 2]
+    }
 
     fun resetAllActive(): List<NoteEvent> {
         val events = ArrayList<NoteEvent>()
@@ -194,22 +267,24 @@ class KeyboardMapper(
         samples: List<FingerKeyboardSample>,
         acousticTapStrength: Float,
         acousticTapTimestampMs: Long = 0L,
-    ): Pair<List<NoteEvent>, Boolean> {
+    ): FrameProcessResult {
         val events = ArrayList<NoteEvent>()
+        val pressScores = HashMap<Int, Float>(samples.size)
         val seen = HashSet<Int>()
         var consumedMicTap = false
         val frameNowMs = samples.maxOfOrNull { it.timestampMs } ?: System.currentTimeMillis()
         val tapTs = if (acousticTapTimestampMs > 0L) acousticTapTimestampMs else frameNowMs
 
         val s = sensitivity.coerceIn(0.1f, 1.0f)
-        val isoDeltaThreshold = 0.17f - s * 0.095f        // Isolated finger downward displacement vs hover
-        val rawDeltaThreshold = 0.22f - s * 0.12f         // Total palm-plane downward displacement
-        val minDownVel = 1.05f - s * 0.58f                // Downward strike velocity threshold
-        val minHardStopDecel = 1.35f - s * 0.72f          // Sharp table-impact deceleration threshold
-        val shadowTouchThreshold = 0.52f - s * 0.22f      // Zero-gap shadow-contact threshold
-        val shadowReleaseThreshold = shadowTouchThreshold - 0.16f
-        val shadowDeltaThreshold = 0.14f - s * 0.065f
-        val micThreshold = 0.34f - s * 0.18f
+        // Low-angle boost: 0.0 when straight overhead (85-90°), up to 1.0 when tilted low (25-45°)
+        val lowAngleFactor = ((72f - cameraTiltDeg) / 42f).coerceIn(0f, 1f)
+
+        val isoDeltaRef = 0.16f - s * 0.085f
+        val bendDeltaRef = 11.5f - s * 5.2f              // Degrees of PIP/DIP joint articulation
+        val minDownVel = 0.95f - s * 0.50f
+        val minHardStopDecel = 1.25f - s * 0.65f
+        val shadowTouchRef = 0.44f - s * 0.18f
+        val micThreshold = 0.36f - s * 0.18f
         val hasMicTap = micTriggerEnabled && acousticTapStrength >= micThreshold
 
         data class StrikeCandidate(
@@ -217,13 +292,13 @@ class KeyboardMapper(
             val state: FingerState,
             val key: KeySpec,
             val handSlot: Int,
-            val impactScore: Float,
+            val pressScore: Float,
             val velocity: Float,
             val hardStopSynced: Boolean,
         )
 
         val visualCandidates = ArrayList<StrikeCandidate>()
-        val micCandidates = ArrayList<StrikeCandidate>()
+        val micAssistCandidates = ArrayList<StrikeCandidate>()
 
         for (sample in samples) {
             seen.add(sample.fingerId)
@@ -234,70 +309,87 @@ class KeyboardMapper(
                 val vF = OneEuroFilter1D(minCutoff = 3.2f, beta = 18f)
                 val rF = OneEuroFilter1D(minCutoff = 4.5f, beta = 26f)
                 val iF = OneEuroFilter1D(minCutoff = 4.5f, beta = 28f)
+                val bF = OneEuroFilter1D(minCutoff = 4.0f, beta = 22f)
                 uF.filter(sample.u, 0.016f)
                 vF.filter(sample.v, 0.016f)
                 rF.filter(sample.knuckleDip, 0.016f)
                 iF.filter(sample.isolatedDip, 0.016f)
+                bF.filter(sample.jointBendDeg, 0.016f)
 
                 states[sample.fingerId] = FingerState(
                     uFilter = uF,
                     vFilter = vF,
                     rawDipFilter = rF,
                     isoDipFilter = iF,
+                    bendFilter = bF,
                     smoothU = sample.u,
                     smoothV = sample.v,
                     smoothRawDip = sample.knuckleDip,
                     smoothIsoDip = sample.isolatedDip,
+                    smoothBendDeg = sample.jointBendDeg,
                     baselineRawDip = sample.knuckleDip,
                     baselineIsoDip = sample.isolatedDip,
+                    baselineBendDeg = sample.jointBendDeg,
                     lastRawDip = sample.knuckleDip,
                     lastIsoDip = sample.isolatedDip,
+                    lastBendDeg = sample.jointBendDeg,
                     lastRawVel = 0f,
                     lastIsoVel = 0f,
                     recentPeakDownVel = 0f,
                     recentPeakDownMs = 0L,
+                    recentMoveSpeed = 0f,
+                    frictionPinFrames = 0,
                     hardStopScore = 0f,
                     hardStopTimeMs = 0L,
                     smoothShadow = sample.shadowContact,
-                    baselineShadow = min(sample.shadowContact, 0.30f),
+                    baselineShadow = min(sample.shadowContact, 0.28f),
                     lastU = sample.u,
                     lastV = sample.v,
                     lastTimeMs = sample.timestampMs,
                     activeMidi = null,
                     lastTriggerMs = -10_000L,
                     holdStartMs = 0L,
+                    pressScoreAnchor = 0f,
                     pressShadowAnchor = 0f,
                     pressDipAnchor = 0f,
-                    touchHoldFrames = 0,
                     releaseGraceFrames = 0,
                     missingSinceMs = 0L,
                 )
+                pressScores[sample.fingerId] = 0f
                 continue
             }
 
             prev.missingSinceMs = 0L
             val dtSec = max(0.008f, (sample.timestampMs - prev.lastTimeMs) / 1000f)
 
-            // 1. One-Euro adaptive filtering: zero lag on fast strikes, rock-steady when holding
             val nextU = prev.uFilter.filter(sample.u, dtSec)
             val nextV = prev.vFilter.filter(sample.v, dtSec)
             val nextRawDip = prev.rawDipFilter.filter(sample.knuckleDip, dtSec)
             val nextIsoDip = prev.isoDipFilter.filter(sample.isolatedDip, dtSec)
+            val nextBendDeg = prev.bendFilter.filter(sample.jointBendDeg, dtSec)
             val nextShadow = prev.smoothShadow * 0.35f + sample.shadowContact * 0.65f
 
             val rawVel = (nextRawDip - prev.lastRawDip) / dtSec
             val isoVel = (nextIsoDip - prev.lastIsoDip) / dtSec
-            val rawDecel = prev.lastRawVel - rawVel
-            val isoDecel = prev.lastIsoVel - isoVel
+            val bendVel = abs(nextBendDeg - prev.lastBendDeg) / dtSec
+            val vVel = (nextV - prev.lastV) / dtSec
             val lateralSpeed = (abs(nextU - prev.lastU) + abs(nextV - prev.lastV)) / dtSec
 
-            // Combined active downward velocity emphasizing finger isolation over whole-hand bob
-            val activeDownVel = isoVel * 0.72f + rawVel * 0.28f
-            val activeDecel = isoDecel * 0.72f + rawDecel * 0.28f
+            // Track recent movement so Friction-Lock knows when a moving finger suddenly pins onto paper!
+            prev.recentMoveSpeed = max(prev.recentMoveSpeed * 0.84f, lateralSpeed)
+            if (lateralSpeed < 0.065f) {
+                prev.frictionPinFrames = min(12, prev.frictionPinFrames + 1)
+            } else {
+                prev.frictionPinFrames = 0
+            }
 
-            // Track recent downward speed peak (over last 55 ms) to detect crisp table Hard-Stop!
+            // In low-angle camera setups (25..65°), downward key press causes crisp +V motion on screen
+            val lowAngleDropVel = if (lowAngleFactor > 0.1f) max(0f, vVel * 1.8f) * lowAngleFactor else 0f
+            val activeDownVel = isoVel * 0.68f + rawVel * 0.22f + lowAngleDropVel * 0.45f
+            val activeDecel = (prev.lastIsoVel - isoVel) * 0.72f + (prev.lastRawVel - rawVel) * 0.28f
+
             if (activeDownVel > prev.recentPeakDownVel || sample.timestampMs - prev.recentPeakDownMs > 55L) {
-                if (activeDownVel > 0.25f) {
+                if (activeDownVel > 0.22f) {
                     prev.recentPeakDownVel = activeDownVel
                     prev.recentPeakDownMs = sample.timestampMs
                 } else if (sample.timestampMs - prev.recentPeakDownMs > 55L) {
@@ -305,41 +397,83 @@ class KeyboardMapper(
                 }
             }
 
-            // Hard-Stop detection: finger was moving down fast and just halted abruptly on the paper!
-            val hadRecentDownwardStroke =
-                prev.recentPeakDownVel >= minDownVel * 0.68f &&
+            val hadDownStroke =
+                prev.recentPeakDownVel >= minDownVel * 0.65f &&
                 (sample.timestampMs - prev.recentPeakDownMs) <= 65L
             val haltedAbruptly = activeDownVel <= prev.recentPeakDownVel * 0.35f &&
                 activeDecel >= minHardStopDecel
-            if (hadRecentDownwardStroke && haltedAbruptly) {
+            if (hadDownStroke && haltedAbruptly) {
                 prev.hardStopScore = (prev.recentPeakDownVel * 0.55f + activeDecel * 0.45f)
                 prev.hardStopTimeMs = sample.timestampMs
             } else if (sample.timestampMs - prev.hardStopTimeMs > 60L) {
                 prev.hardStopScore = 0f
             }
 
-            val rawDelta = nextRawDip - prev.baselineRawDip
             val isoDelta = nextIsoDip - prev.baselineIsoDip
+            val bendDelta = abs(nextBendDeg - prev.baselineBendDeg)
             val shadowDelta = nextShadow - prev.baselineShadow
             val key = hitTest(nextU, nextV)
             val onBlackKey = key?.isBlack == true
 
-            val strongContact = if (onBlackKey) {
-                isoDelta >= isoDeltaThreshold * 0.75f || rawDelta >= rawDeltaThreshold * 0.85f
+            // ── UNIFIED AUTONOMOUS VISUAL PRESS SCORE (0.0 .. 1.5; >= 1.0 triggers SILENTLY!) ──
+            val dipTerm = (isoDelta / isoDeltaRef.coerceAtLeast(0.04f)).coerceIn(0f, 1.15f) * 0.42f
+            val bendTerm = ((bendDelta / bendDeltaRef.coerceAtLeast(3.5f)) * 0.34f +
+                (bendVel / 95f).coerceIn(0f, 0.22f)).coerceIn(0f, 0.48f)
+
+            val shadowTerm = if (onBlackKey) {
+                // On black keys, reference-diff still catches contact edges; blend mildly so black keys stay crisp
+                (nextShadow / (shadowTouchRef * 1.1f).coerceAtLeast(0.15f)).coerceIn(0f, 0.65f) * 0.35f
             } else {
-                (nextShadow >= shadowTouchThreshold && shadowDelta >= shadowDeltaThreshold * 0.50f) ||
-                    isoDelta >= isoDeltaThreshold * 1.05f
+                val absSh = (nextShadow / shadowTouchRef.coerceAtLeast(0.15f)).coerceIn(0f, 1.15f)
+                val relSh = (shadowDelta / 0.16f).coerceIn(0f, 1.0f)
+                (absSh * 0.60f + relSh * 0.40f) * 0.46f
             }
 
-            if (strongContact) {
-                prev.touchHoldFrames = min(15, prev.touchHoldFrames + 1)
+            val hardStopFresh = prev.hardStopScore > 0f && abs(sample.timestampMs - prev.hardStopTimeMs) <= 40L
+            val hardStopTerm = if (hardStopFresh) {
+                (prev.hardStopScore / (minHardStopDecel * 1.4f)).coerceIn(0.25f, 0.55f)
             } else {
-                prev.touchHoldFrames = 0
-                if (prev.activeMidi == null) {
-                    prev.baselineRawDip = prev.baselineRawDip * 0.90f + nextRawDip * 0.10f
-                    prev.baselineIsoDip = prev.baselineIsoDip * 0.88f + nextIsoDip * 0.12f
-                    prev.baselineShadow = prev.baselineShadow * 0.88f + min(nextShadow, 0.40f) * 0.12f
+                0f
+            }
+
+            // Friction-Lock: finger was moving and suddenly stuck to a single paper coordinate!
+            val frictionLockTerm = if (
+                prev.frictionPinFrames in 1..6 &&
+                prev.recentMoveSpeed > 0.085f &&
+                (isoDelta > isoDeltaRef * 0.35f || bendDelta > bendDeltaRef * 0.35f || nextShadow > shadowTouchRef * 0.7f)
+            ) {
+                0.24f
+            } else {
+                0f
+            }
+
+            // 2-Second Paper Calibration bonus: directly measures match against YOUR learned paper surface!
+            val cal = calibratedByFinger[sample.fingerId] ?: globalCalibration
+            val calibrationTerm = if (cal != null) {
+                val dipMatch = 1f - (abs(nextIsoDip - cal.touchDip) / 0.18f).coerceIn(0f, 1f)
+                val bendMatch = 1f - (abs(nextBendDeg - cal.touchBendDeg) / 18f).coerceIn(0f, 1f)
+                val shMatch = if (onBlackKey) 0.5f else 1f - (abs(nextShadow - cal.touchShadow) / 0.25f).coerceIn(0f, 1f)
+                val closeness = (dipMatch * 0.45f + bendMatch * 0.35f + shMatch * 0.20f)
+                // Only add strong surface-match credit if finger moved away from hover toward calibrated paper
+                if (closeness > 0.52f && (isoDelta > 0.03f || bendDelta > 3.5f || nextShadow > shadowTouchRef * 0.75f)) {
+                    (closeness - 0.50f) * 0.90f
+                } else {
+                    0f
                 }
+            } else {
+                0f
+            }
+
+            val totalPressScore = (dipTerm + bendTerm + shadowTerm + hardStopTerm + frictionLockTerm + calibrationTerm)
+                .coerceIn(0f, 1.55f)
+            pressScores[sample.fingerId] = totalPressScore.coerceIn(0f, 1f)
+
+            // Adapt hover baselines ONLY when finger is clearly hovering (low press score and not holding a key)
+            if (prev.activeMidi == null && totalPressScore < 0.55f) {
+                prev.baselineRawDip = prev.baselineRawDip * 0.91f + nextRawDip * 0.09f
+                prev.baselineIsoDip = prev.baselineIsoDip * 0.89f + nextIsoDip * 0.11f
+                prev.baselineBendDeg = prev.baselineBendDeg * 0.90f + nextBendDeg * 0.10f
+                prev.baselineShadow = prev.baselineShadow * 0.89f + min(nextShadow, 0.38f) * 0.11f
             }
 
             // ── FAST, CRISP HOLD & RELEASE EVALUATION ──
@@ -347,13 +481,9 @@ class KeyboardMapper(
             if (prevMidi != null) {
                 val heldMs = sample.timestampMs - prev.holdStartMs
                 val stayedOnKey = isStillInsideHeldKey(prevMidi, nextU, nextV)
-                val prevKeyIsBlack = keyByMidi[prevMidi]?.isBlack == true
 
-                val adaptiveReleaseShadow = max(shadowReleaseThreshold, prev.pressShadowAnchor - 0.22f)
-                val dipReleased = isoDelta < isoDeltaThreshold * 0.30f &&
-                    (prev.pressDipAnchor - nextIsoDip) > isoDeltaThreshold * 0.32f
-                val shadowReleased = prevKeyIsBlack || nextShadow < adaptiveReleaseShadow
-                val clearlyLifted = dipReleased && shadowReleased
+                val releaseScoreThreshold = max(0.46f, min(0.68f, prev.pressScoreAnchor * 0.58f))
+                val clearlyLifted = totalPressScore < releaseScoreThreshold
                 val fastLiftOff = activeDownVel < -minDownVel * 1.10f
 
                 if (!stayedOnKey) {
@@ -372,70 +502,32 @@ class KeyboardMapper(
                 }
             }
 
-            // ── ZERO-DELAY STRIKE & MULTI-FINGER DISAMBIGUATION ──
+            // ── AUTONOMOUS SILENT STRIKE EVALUATION (NO MIC REQUIRED!) ──
             val elapsed = sample.timestampMs - prev.lastTriggerMs
             if (prev.activeMidi == null && key != null && elapsed >= debounceMs && lateralSpeed < 2.8f) {
                 val handSlot = sample.fingerId / 5
-                val hardStopFresh = prev.hardStopScore > 0f &&
-                    abs(sample.timestampMs - prev.hardStopTimeMs) <= 35L
                 val hardStopSyncedToMic = prev.hardStopScore > 0f &&
                     abs(prev.hardStopTimeMs - tapTs) <= HARD_STOP_SYNC_WINDOW_MS
 
-                val shadowOk = onBlackKey ||
-                    (nextShadow >= shadowTouchThreshold && shadowDelta >= shadowDeltaThreshold * 0.55f)
+                val dyn = max(prev.hardStopScore * 0.55f, max(activeDownVel, bendVel * 0.015f)) / (minDownVel * 2.4f)
+                val baseVel = min(1f, 0.36f + dyn.coerceIn(0f, 1f) * 0.48f + nextShadow * 0.16f)
+                // Optional mic velocity booster (adds expression without ever blocking silent visual triggers!)
+                val boostedVel = if (hasMicTap) {
+                    min(1f, max(baseVel, 0.42f + acousticTapStrength * 0.58f))
+                } else {
+                    baseVel
+                }
 
-                // Composite multi-finger discriminability score: strongly rewards isolated finger + hard-stop!
-                val impactScore =
-                    (if (hardStopFresh) prev.hardStopScore * 1.65f else 0f) +
-                    max(0f, isoDelta) * 4.2f +
-                    max(0f, rawDelta) * 1.1f +
-                    max(0f, activeDownVel) * 0.85f +
-                    (if (onBlackKey) 0.35f else nextShadow * 1.25f + max(0f, shadowDelta) * 1.1f)
-
-                // Frame-0 Visual Strike Triggers (no multi-frame wait!)
-                val hardStopVisualStrike =
-                    hardStopFresh &&
-                    (isoDelta >= isoDeltaThreshold * 0.45f || rawDelta >= rawDeltaThreshold * 0.55f) &&
-                    (shadowOk || prev.hardStopScore >= minHardStopDecel * 1.35f)
-
-                val isolatedFastStrike =
-                    isoDelta >= isoDeltaThreshold * 0.95f &&
-                    activeDownVel >= minDownVel * 0.78f &&
-                    (shadowOk || isoDelta >= isoDeltaThreshold * 1.30f)
-
-                val steadyLegatoTouch =
-                    prev.touchHoldFrames >= 2 &&
-                    lateralSpeed < 0.55f &&
-                    isoDelta >= isoDeltaThreshold * 0.90f &&
-                    shadowOk
-
-                if (hardStopVisualStrike || isolatedFastStrike || steadyLegatoTouch) {
-                    val dyn = max(prev.hardStopScore * 0.6f, activeDownVel) / (minDownVel * 2.5f)
-                    val vel = min(1f, 0.38f + dyn.coerceIn(0f, 1f) * 0.46f + nextShadow * 0.16f)
+                if (totalPressScore >= 1.0f) {
                     visualCandidates.add(
-                        StrikeCandidate(sample, prev, key, handSlot, impactScore, vel, hardStopSyncedToMic)
+                        StrikeCandidate(sample, prev, key, handSlot, totalPressScore, boostedVel, hardStopSyncedToMic)
                     )
-                } else if (hasMicTap) {
-                    // Acoustic desk-tap candidate: heavily prioritizes the exact finger with a Hard-Stop at tapTs!
-                    val micSyncScore =
-                        (if (hardStopSyncedToMic) prev.hardStopScore * 2.6f + 1.8f else 0f) +
-                        max(0f, prev.recentPeakDownVel) * (if (sample.timestampMs - prev.recentPeakDownMs <= 50L) 1.2f else 0f) +
-                        max(0f, isoDelta) * 4.5f +
-                        max(0f, activeDownVel) * 0.95f +
-                        (if (onBlackKey) 0.30f else nextShadow * 1.35f + max(0f, shadowDelta) * 1.2f)
-
-                    val hasMeaningfulMotion =
-                        hardStopSyncedToMic ||
-                        isoDelta >= isoDeltaThreshold * 0.30f ||
-                        activeDownVel >= minDownVel * 0.35f ||
-                        (!onBlackKey && nextShadow >= shadowTouchThreshold && shadowDelta >= shadowDeltaThreshold * 0.4f)
-
-                    if (hasMeaningfulMotion) {
-                        val vel = min(1f, 0.42f + acousticTapStrength * 0.58f)
-                        micCandidates.add(
-                            StrikeCandidate(sample, prev, key, handSlot, micSyncScore, vel, hardStopSyncedToMic)
-                        )
-                    }
+                } else if (hasMicTap && totalPressScore >= 0.72f) {
+                    // Optional gentle assist ONLY for borderline fingers already >= 72% visually pressing!
+                    val assistScore = totalPressScore + (if (hardStopSyncedToMic) 0.45f else 0f)
+                    micAssistCandidates.add(
+                        StrikeCandidate(sample, prev, key, handSlot, assistScore, boostedVel, hardStopSyncedToMic)
+                    )
                 }
             }
 
@@ -443,8 +535,10 @@ class KeyboardMapper(
             prev.smoothV = nextV
             prev.smoothRawDip = nextRawDip
             prev.smoothIsoDip = nextIsoDip
+            prev.smoothBendDeg = nextBendDeg
             prev.lastRawDip = nextRawDip
             prev.lastIsoDip = nextIsoDip
+            prev.lastBendDeg = nextBendDeg
             prev.lastRawVel = rawVel
             prev.lastIsoVel = isoVel
             prev.smoothShadow = nextShadow
@@ -453,20 +547,19 @@ class KeyboardMapper(
             prev.lastTimeMs = sample.timestampMs
         }
 
-        // ── INTRA-HAND DOMINANCE FILTER FOR VISUAL STRIKES ──
-        // If 1 finger strikes hard and drags a neighbor slightly over threshold on the same hand,
-        // keep ONLY the dominant striking finger(s) (>= 66% of hand's top impactScore)!
+        // Intra-hand dominance filter: prevents a passively co-moving neighbor finger from firing with an active finger
         if (visualCandidates.isNotEmpty()) {
             val byHand = visualCandidates.groupBy { it.handSlot }
             for ((_, handCands) in byHand) {
-                val topHandScore = handCands.maxOf { it.impactScore }
-                val winners = handCands.filter { it.impactScore >= topHandScore * 0.66f }
+                val topScore = handCands.maxOf { it.pressScore }
+                val winners = handCands.filter { it.pressScore >= topScore * 0.74f }
                 for (w in winners) {
                     triggerFinger(
                         w.sample.fingerId,
                         w.key.midi,
                         w.velocity,
                         w.sample.timestampMs,
+                        w.pressScore,
                         w.state.smoothShadow,
                         w.state.smoothIsoDip,
                         w.state,
@@ -480,25 +573,23 @@ class KeyboardMapper(
             }
         }
 
-        // ── ACOUSTIC MIC-TAP + HARD-STOP RESOLUTION (Single Note vs. Crisp Multi-Finger Chord) ──
-        if (hasMicTap && !consumedMicTap && micCandidates.isNotEmpty()) {
-            // Filter out any finger that just triggered visually above
-            val remaining = micCandidates.filter { it.state.activeMidi == null }
+        // Borderline mic assist (strictly secondary to visual detection!)
+        if (hasMicTap && !consumedMicTap && micAssistCandidates.isNotEmpty()) {
+            val remaining = micAssistCandidates.filter { it.state.activeMidi == null }
             if (remaining.isNotEmpty()) {
-                val sorted = remaining.sortedByDescending { it.impactScore }
+                val sorted = remaining.sortedByDescending { it.pressScore }
                 val top = sorted.first()
-                // Strict 76% band on same hand prevents passive neighbor triggers; 65% across opposite hand allows 2-hand chords!
                 val winners = sorted.filter { cand ->
-                    val ratio = if (cand.handSlot == top.handSlot) 0.76f else 0.65f
-                    cand.impactScore >= top.impactScore * ratio
+                    val ratio = if (cand.handSlot == top.handSlot) 0.80f else 0.70f
+                    cand.pressScore >= top.pressScore * ratio
                 }.take(6)
-
                 for (w in winners) {
                     triggerFinger(
                         w.sample.fingerId,
                         w.key.midi,
                         w.velocity,
                         w.sample.timestampMs,
+                        w.pressScore,
                         w.state.smoothShadow,
                         w.state.smoothIsoDip,
                         w.state,
@@ -510,7 +601,7 @@ class KeyboardMapper(
             }
         }
 
-        // 3. Clean up fingers that left the camera frame (120ms occlusion grace for held chords)
+        // Clean up fingers that left the camera frame (120ms occlusion grace for held chords)
         val iterator = states.entries.iterator()
         while (iterator.hasNext()) {
             val (id, st) = iterator.next()
@@ -528,7 +619,16 @@ class KeyboardMapper(
             }
         }
 
-        return Pair(events, consumedMicTap)
+        val pressedFingerIds = states.entries.mapNotNullTo(HashSet()) { (id, st) ->
+            if (st.activeMidi != null) id else null
+        }
+
+        return FrameProcessResult(
+            events = events,
+            consumedMicTap = consumedMicTap,
+            pressScores = pressScores,
+            pressedFingerIds = pressedFingerIds,
+        )
     }
 
     private fun triggerFinger(
@@ -536,6 +636,7 @@ class KeyboardMapper(
         midi: Int,
         velocity: Float,
         timestampMs: Long,
+        pressScore: Float,
         shadowLevel: Float,
         dipLevel: Float,
         state: FingerState,
@@ -546,6 +647,7 @@ class KeyboardMapper(
             state.activeMidi = midi
             state.lastTriggerMs = timestampMs
             state.holdStartMs = timestampMs
+            state.pressScoreAnchor = pressScore
             state.pressShadowAnchor = shadowLevel
             state.pressDipAnchor = dipLevel
             state.releaseGraceFrames = 0

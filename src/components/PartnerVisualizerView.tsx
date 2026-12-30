@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Crosshair,
   ExternalLink,
   FolderOpen,
   Maximize2,
@@ -34,7 +35,10 @@ import {
   isValidPairingCode,
   sanitizePairingCode,
   type RelayConnectionState,
+  type RemoteCalibCommand,
+  type RemoteCalibState,
 } from '../logic/partnerRelay';
+import { RemoteCalibrationModal } from './RemoteCalibrationModal';
 
 export interface PartnerVisualizerViewProps {
   presets: InstrumentPreset[];
@@ -382,6 +386,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const [relayStatus, setRelayStatus] = useState<RelayConnectionState>('idle');
   const [pairedPeerLabel, setPairedPeerLabel] = useState<string>('');
   const [relayMessageCount, setRelayMessageCount] = useState<number>(0);
+  const [remoteCalibOpen, setRemoteCalibOpen] = useState<boolean>(false);
+  const [remoteCalibState, setRemoteCalibState] = useState<RemoteCalibState | null>(null);
   const [activeDisplayNotes, setActiveDisplayNotes] = useState<Set<number>>(
     () => new Set([60, 64, 81, 84])
   );
@@ -1209,12 +1215,30 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           }
           handleExternalPartnerMessage(msg);
         },
+        onCalibState: (st) => {
+          setRemoteCalibState((prev) => ({
+            ...st,
+            snapshotJpg: st.snapshotJpg ?? prev?.snapshotJpg,
+          }));
+        },
       });
       relayRef.current = client;
       client.connect(clean);
     },
     [handleExternalPartnerMessage, releaseAllLiveNotes]
   );
+
+  const handleSendRemoteCommand = useCallback((cmd: RemoteCalibCommand) => {
+    relayRef.current?.sendRemoteCommand(cmd);
+  }, []);
+
+  const handleOpenRemoteCalib = useCallback(() => {
+    setPairingPanelOpen(false);
+    setRemoteCalibOpen(true);
+    if (relayRef.current) {
+      relayRef.current.sendRemoteCommand({ action: 'requestState' });
+    }
+  }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1239,6 +1263,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       releaseAllLiveNotes();
       setRelayStatus('idle');
       setPairedPeerLabel('');
+      setRemoteCalibState(null);
       return;
     }
     connectWithCode(pairingCodeInput);
@@ -1431,6 +1456,22 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
           <button
             type="button"
+            onClick={handleOpenRemoteCalib}
+            title="Handy-Kamera manuell am PC kalibrieren"
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap ${
+              remoteCalibOpen
+                ? 'border-sky-400/60 bg-sky-400/20 text-sky-100'
+                : relayStatus === 'connected'
+                ? 'border-sky-400/45 bg-sky-400/12 text-sky-200 hover:bg-sky-400/22'
+                : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
+            }`}
+          >
+            <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+            Fern-Kalibrierung
+          </button>
+
+          <button
+            type="button"
             onClick={() => setCinemaMode((v) => !v)}
             aria-pressed={cinemaMode}
             title={cinemaMode ? 'Fußleiste einblenden' : 'Kino-Modus (maximale Bühne)'}
@@ -1582,6 +1623,17 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
                 <p className="text-[11px] leading-relaxed text-slate-400">
                   In der Android-App (oder im Live-HUD) auf <span className="text-slate-200 font-medium">Partner-PC</span> tippen und den 5-stelligen Code hier eingeben. Funktioniert verschlüsselt über Netlify HTTPS.
                 </p>
+
+                {relayStatus === 'connected' && (
+                  <button
+                    type="button"
+                    onClick={handleOpenRemoteCalib}
+                    className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-xl border border-sky-400/45 bg-sky-400/15 text-xs font-semibold text-sky-100 hover:bg-sky-400/25 transition-colors"
+                  >
+                    <Crosshair className="h-3.5 w-3.5" aria-hidden="true" />
+                    Fern-Kalibrierung öffnen (Live-Kamerabild)
+                  </button>
+                )}
               </form>
 
               <div className="rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-3">
@@ -1662,6 +1714,16 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           </div>
         </footer>
       )}
+      {/* Remote Manual Calibration Modal (PC -> Android Phone) */}
+      <RemoteCalibrationModal
+        open={remoteCalibOpen}
+        relayStatus={relayStatus}
+        pairingCode={pairingCodeInput}
+        calibState={remoteCalibState}
+        onSendCommand={handleSendRemoteCommand}
+        onOpenPairing={() => setPairingPanelOpen(true)}
+        onClose={() => setRemoteCalibOpen(false)}
+      />
     </main>
   );
 };

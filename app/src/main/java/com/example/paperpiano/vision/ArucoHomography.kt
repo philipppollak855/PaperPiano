@@ -22,6 +22,7 @@ data class ArucoUpdateResult(
     val visibleMarkerIds: Set<Int>,
     val trackedCount: Int,
     val linesLocked: Boolean = false,
+    val estimatedTiltDeg: Float = 75f,
     val requestFlipX: Boolean = false,
     val requestFlipY: Boolean = false,
 )
@@ -54,6 +55,10 @@ class ArucoHomography {
 
     @Volatile
     var linesLocked: Boolean = false
+        private set
+
+    @Volatile
+    var estimatedTiltDeg: Float = 75f
         private set
 
     // Immutable lock-free 3x3 projective matrices (row-major 9 doubles)
@@ -284,7 +289,15 @@ class ArucoHomography {
                     // Update baseline corners while flip is pending
                     corners = arucoOrdered
                     recomputeFromCorners(arucoOrdered)
-                    return ArucoUpdateResult(true, visibleIds, 4, false, reqX, reqY)
+                    return ArucoUpdateResult(
+                        updated = true,
+                        visibleMarkerIds = visibleIds,
+                        trackedCount = 4,
+                        linesLocked = false,
+                        estimatedTiltDeg = estimatedTiltDeg,
+                        requestFlipX = reqX,
+                        requestFlipY = reqY,
+                    )
                 } else {
                     pendingFlipX = false
                     pendingFlipY = false
@@ -296,11 +309,11 @@ class ArucoHomography {
                 linesLocked = measuredLinesOk
                 corners = finalQuad
                 recomputeFromCorners(finalQuad)
-                return ArucoUpdateResult(true, visibleIds, 4, measuredLinesOk, false, false)
+                return ArucoUpdateResult(true, visibleIds, 4, measuredLinesOk, estimatedTiltDeg, false, false)
             }
         }
 
-        return ArucoUpdateResult(false, visibleIds, validCount, linesLocked)
+        return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
     }
 
     // ── PRINTED LINE MEASUREMENT (4 Border Lines + 25 Black-Key Column Lines) ──
@@ -698,6 +711,26 @@ class ArucoHomography {
         val pair = computeHomographyArrays(quad) ?: return
         hUnitToScreen = pair.first
         hScreenToUnit = pair.second
+        estimatedTiltDeg = estimateCameraTiltDeg(quad)
+    }
+
+    /**
+     * Estimates camera viewing elevation angle (25° = low oblique angle, 90° = straight overhead)
+     * from perspective trapezoid foreshortening of the printed keyboard rectangle.
+     */
+    private fun estimateCameraTiltDeg(q: List<Point2f>): Float {
+        if (q.size != 4) return 75f
+        val topW = hypot(q[1].x - q[0].x, q[1].y - q[0].y).coerceAtLeast(1e-3f)
+        val botW = hypot(q[2].x - q[3].x, q[2].y - q[3].y).coerceAtLeast(1e-3f)
+        val avgH = (hypot(q[3].x - q[0].x, q[3].y - q[0].y) + hypot(q[2].x - q[1].x, q[2].y - q[1].y)) * 0.5f
+        val avgW = (topW + botW) * 0.5f
+        // Taper ratio < 1.0 indicates tilted perspective (further edge looks narrower)
+        val taper = min(topW, botW) / max(topW, botW)
+        // Standard 61-key aspect height/width is ~0.18..0.32; strong vertical compression also indicates low angle
+        val aspectTilt = (avgH / avgW.coerceAtLeast(1e-3f) / 0.28f).coerceIn(0.35f, 1.0f)
+        val taperTilt = ((taper - 0.58f) / 0.40f).coerceIn(0f, 1f)
+        val combined = (taperTilt * 0.65f + aspectTilt * 0.35f).coerceIn(0f, 1f)
+        return 25f + combined * 65f // 25° (low oblique) .. 90° (straight top-down)
     }
 
     private fun projectWithH(m: DoubleArray, x: Float, y: Float): Point2f? {

@@ -15,9 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -66,6 +68,14 @@ fun PaperPianoHud(
     autoArucoEnabled: Boolean,
     visibleMarkerIds: Set<Int>,
     linesLocked: Boolean = false,
+    cameraTiltDeg: Float = 90f,
+    torchEnabled: Boolean = false,
+    onToggleTorch: () -> Unit = {},
+    paperCalibrated: Boolean = false,
+    paperCalibCountdownSec: Int = 0,
+    onStartPaperCalibration: () -> Unit = {},
+    hasReferenceBoard: Boolean = false,
+    onCaptureReferenceBoard: () -> Unit = {},
     onToggleAutoAruco: () -> Unit,
     onResetCalibration: () -> Unit,
     availableLenses: List<CameraLensOption>,
@@ -330,15 +340,43 @@ fun PaperPianoHud(
 
             fingertips.forEach { tip ->
                 val center = camNormToViewPx(tip.xNorm, tip.yNorm, w, h, cameraAspectRatio)
-                val touchingShadow = tip.shadowContact >= 0.42f
-                val markerColor = if (touchingShadow) Color(0xFFF59E0B) else Color(0xFF38BDF8)
+                val score = tip.pressScore.coerceIn(0f, 1.35f)
+                val sweepDeg = (score.coerceAtMost(1f) * 360f)
+                val ringColor = when {
+                    tip.isPressed -> Color(0xFF10B981)
+                    score >= 0.72f -> Color(0xFFF59E0B)
+                    else -> Color(0xFF38BDF8)
+                }
+                val outerRadius = if (tip.isPressed) 20f else 15f
                 drawCircle(
-                    color = markerColor.copy(alpha = if (touchingShadow) 0.35f else 0.18f),
-                    radius = if (touchingShadow) 18f else 12f,
+                    color = ringColor.copy(alpha = if (tip.isPressed) 0.34f else 0.14f),
+                    radius = outerRadius,
                     center = center,
                 )
-                drawCircle(color = markerColor, radius = if (touchingShadow) 11f else 8f, center = center)
-                drawCircle(color = Color.White, radius = 4f, center = center)
+                // Background track ring
+                drawCircle(
+                    color = Color(0x55E2E8F0),
+                    radius = outerRadius,
+                    center = center,
+                    style = Stroke(width = 2.6f),
+                )
+                // Live press-score arc meter (0%..100%)
+                if (sweepDeg > 3f) {
+                    drawArc(
+                        color = ringColor,
+                        startAngle = -90f,
+                        sweepAngle = sweepDeg,
+                        useCenter = false,
+                        topLeft = Offset(center.x - outerRadius, center.y - outerRadius),
+                        size = Size(outerRadius * 2f, outerRadius * 2f),
+                        style = Stroke(
+                            width = if (tip.isPressed) 4.5f else 3.4f,
+                            cap = StrokeCap.Round,
+                        ),
+                    )
+                }
+                drawCircle(color = ringColor, radius = if (tip.isPressed) 7.5f else 5.5f, center = center)
+                drawCircle(color = Color.White, radius = 3f, center = center)
             }
         }
 
@@ -470,6 +508,24 @@ fun PaperPianoHud(
             }
         }
 
+        // Live 2-second paper surface calibration banner
+        if (paperCalibCountdownSec > 0) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 64.dp)
+                    .background(Color(0xE6042F2E), shape = RoundedCornerShape(12.dp))
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "Alle Finger locker aufs Papier legen… ${paperCalibCountdownSec}s",
+                    color = Color(0xFF6EE7B7),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
         // Subtle bottom calibration hint only when unlocked and <3 markers visible
         if (!isLocked && !(autoArucoEnabled && visibleMarkerIds.size >= 3)) {
             Box(
@@ -501,6 +557,17 @@ fun PaperPianoHud(
                 autoArucoEnabled = autoArucoEnabled,
                 visibleMarkerCount = visibleMarkerIds.size,
                 isLocked = isLocked,
+                cameraTiltDeg = cameraTiltDeg,
+                torchEnabled = torchEnabled,
+                onToggleTorch = onToggleTorch,
+                paperCalibrated = paperCalibrated,
+                paperCalibCountdownSec = paperCalibCountdownSec,
+                onStartPaperCalibration = {
+                    settingsOpen = false
+                    onStartPaperCalibration()
+                },
+                hasReferenceBoard = hasReferenceBoard,
+                onCaptureReferenceBoard = onCaptureReferenceBoard,
                 onToggleAutoAruco = onToggleAutoAruco,
                 onToggleLock = onToggleLock,
                 onResetCalibration = onResetCalibration,
@@ -583,6 +650,14 @@ private fun SettingsControlDialog(
     autoArucoEnabled: Boolean,
     visibleMarkerCount: Int,
     isLocked: Boolean,
+    cameraTiltDeg: Float,
+    torchEnabled: Boolean,
+    onToggleTorch: () -> Unit,
+    paperCalibrated: Boolean,
+    paperCalibCountdownSec: Int,
+    onStartPaperCalibration: () -> Unit,
+    hasReferenceBoard: Boolean,
+    onCaptureReferenceBoard: () -> Unit,
     onToggleAutoAruco: () -> Unit,
     onToggleLock: () -> Unit,
     onResetCalibration: () -> Unit,
@@ -713,7 +788,9 @@ private fun SettingsControlDialog(
                             }
                         }
 
-                        SettingsSectionCard(title = "Kalibrierung (4 Marker)") {
+                        SettingsSectionCard(
+                            title = "Kalibrierung & Winkel (${cameraTiltDeg.toInt()}° · ${if (cameraTiltDeg < 65f) "Flachwinkel" else "Draufsicht"})",
+                        ) {
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -728,12 +805,44 @@ private fun SettingsControlDialog(
                                     onClick = onToggleLock,
                                     label = { Text(if (isLocked) "Fixiert ✓" else "Fixieren", fontSize = 12.sp) },
                                 )
+                                FilterChip(
+                                    selected = torchEnabled,
+                                    onClick = onToggleTorch,
+                                    label = { Text(if (torchEnabled) "LED-Licht ✓" else "LED-Licht", fontSize = 12.sp) },
+                                )
                                 OutlinedButton(
                                     onClick = onResetCalibration,
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                 ) {
                                     Text("Reset", fontSize = 12.sp)
                                 }
+                            }
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onStartPaperCalibration,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    val label = when {
+                                        paperCalibCountdownSec > 0 -> "Anlernen (${paperCalibCountdownSec}s)…"
+                                        paperCalibrated -> "Papier ✓ (Neu 2s)"
+                                        else -> "Papier anlernen (2s)"
+                                    }
+                                    Text(label, fontSize = 12.sp)
+                                }
+                                FilterChip(
+                                    selected = hasReferenceBoard,
+                                    onClick = onCaptureReferenceBoard,
+                                    label = {
+                                        Text(
+                                            if (hasReferenceBoard) "Leere Tastatur ✓" else "Leere Tastatur",
+                                            fontSize = 12.sp,
+                                        )
+                                    },
+                                )
                             }
                         }
                     }
@@ -759,7 +868,7 @@ private fun SettingsControlDialog(
                                 FilterChip(
                                     selected = micTriggerEnabled,
                                     onClick = onToggleMicTrigger,
-                                    label = { Text("Mikrofon-Tap", fontSize = 12.sp) },
+                                    label = { Text("Mikro-Boost (opt.)", fontSize = 12.sp) },
                                 )
                                 FilterChip(
                                     selected = sustainEnabled,

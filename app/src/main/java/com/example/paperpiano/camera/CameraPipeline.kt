@@ -52,6 +52,9 @@ class CameraPipeline(
     private var activeOption: CameraLensOption = DEFAULT_MAIN_LENS
     private var cachedOptions: List<CameraLensOption> = listOf(DEFAULT_MAIN_LENS)
 
+    @Volatile
+    private var torchRequested: Boolean = false
+
     companion object {
         private const val TAG = "PaperPianoCamera"
         val DEFAULT_MAIN_LENS = CameraLensOption(
@@ -155,6 +158,24 @@ class CameraPipeline(
 
         applyZoomRatio(boundCamera, activeOption.zoomRatio)
         applyCamera2Controls(boundCamera, lockFocusAndExposure, activeOption.macroMode)
+        applyTorch(boundCamera, torchRequested)
+    }
+
+    fun setTorchEnabled(enabled: Boolean): Boolean {
+        torchRequested = enabled
+        val cam = activeCamera ?: return false
+        return applyTorch(cam, enabled)
+    }
+
+    private fun applyTorch(camera: Camera, enabled: Boolean): Boolean {
+        return runCatching {
+            if (camera.cameraInfo.hasFlashUnit()) {
+                camera.cameraControl.enableTorch(enabled)
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
     }
 
     fun updateTargetRotation(surfaceRotation: Int) {

@@ -28,9 +28,55 @@ export interface RelayHandshakePayload {
   timestampMs: number;
 }
 
+export interface RemoteCalibState {
+  corners: [
+    [number, number],
+    [number, number],
+    [number, number],
+    [number, number],
+  ];
+  isLocked: boolean;
+  autoAruco: boolean;
+  mirrorX: boolean;
+  mirrorY: boolean;
+  torch: boolean;
+  micTrigger: boolean;
+  sensitivity: number;
+  paperCalibrated: boolean;
+  linesLocked: boolean;
+  tiltDeg: number;
+  snapshotJpg?: string;
+}
+
+export type RemoteCalibCommand =
+  | { action: 'requestState' }
+  | {
+      action: 'setCorners';
+      corners: [
+        [number, number],
+        [number, number],
+        [number, number],
+        [number, number],
+      ];
+    }
+  | {
+      action: 'setOptions';
+      isLocked?: boolean;
+      autoAruco?: boolean;
+      mirrorX?: boolean;
+      mirrorY?: boolean;
+      torch?: boolean;
+      micTrigger?: boolean;
+      sensitivity?: number;
+    }
+  | { action: 'captureRef' }
+  | { action: 'startPaperCalib' }
+  | { action: 'resetCalib' };
+
 export type IncomingRelayPacket =
   | { kind: 'handshake'; payload: RelayHandshakePayload }
-  | { kind: 'midi'; message: PartnerMessage; senderId?: string };
+  | { kind: 'midi'; message: PartnerMessage; senderId?: string }
+  | { kind: 'calibState'; payload: RemoteCalibState };
 
 /**
  * Generates a random 5-digit pairing code (10000..99999).
@@ -232,6 +278,58 @@ export function parseRelayEnvelope(
       };
     }
 
+    if (obj.type === 'calibState' && Array.isArray(obj.corners) && obj.corners.length === 4) {
+      const parsedCorners: [number, number][] = [];
+      for (const pair of obj.corners) {
+        if (
+          Array.isArray(pair) &&
+          pair.length >= 2 &&
+          typeof pair[0] === 'number' &&
+          typeof pair[1] === 'number' &&
+          Number.isFinite(pair[0]) &&
+          Number.isFinite(pair[1])
+        ) {
+          parsedCorners.push([
+            Math.max(0.005, Math.min(0.995, pair[0])),
+            Math.max(0.005, Math.min(0.995, pair[1])),
+          ]);
+        }
+      }
+      if (parsedCorners.length === 4) {
+        return {
+          kind: 'calibState',
+          payload: {
+            corners: [
+              parsedCorners[0],
+              parsedCorners[1],
+              parsedCorners[2],
+              parsedCorners[3],
+            ],
+            isLocked: Boolean(obj.isLocked),
+            autoAruco: Boolean(obj.autoAruco),
+            mirrorX: Boolean(obj.mirrorX),
+            mirrorY: Boolean(obj.mirrorY),
+            torch: Boolean(obj.torch),
+            micTrigger: Boolean(obj.micTrigger),
+            sensitivity:
+              typeof obj.sensitivity === 'number' && Number.isFinite(obj.sensitivity)
+                ? Math.max(0.1, Math.min(1.0, obj.sensitivity))
+                : 0.65,
+            paperCalibrated: Boolean(obj.paperCalibrated),
+            linesLocked: Boolean(obj.linesLocked),
+            tiltDeg:
+              typeof obj.tiltDeg === 'number' && Number.isFinite(obj.tiltDeg)
+                ? Math.round(obj.tiltDeg)
+                : 90,
+            snapshotJpg:
+              typeof obj.snapshotJpg === 'string' && obj.snapshotJpg.length > 0
+                ? obj.snapshotJpg
+                : undefined,
+          },
+        };
+      }
+    }
+
     const midiMsg = parsePartnerMessage(obj);
     if (midiMsg) {
       return {
@@ -249,6 +347,7 @@ export function parseRelayEnvelope(
 export interface PartnerRelayCallbacks {
   onStateChange: (state: RelayConnectionState, peerLabel?: string) => void;
   onMidiMessage: (msg: PartnerMessage) => void;
+  onCalibState?: (state: RemoteCalibState) => void;
 }
 
 /**
@@ -351,6 +450,12 @@ export class PartnerWssRelayClient {
               this.callbacks.onStateChange('connected', 'Verbundenes Gerät');
             }
             this.callbacks.onMidiMessage(parsed.message);
+          } else if (parsed.kind === 'calibState') {
+            if (!this.peerPaired) {
+              this.peerPaired = true;
+              this.callbacks.onStateChange('connected', 'Android-App');
+            }
+            this.callbacks.onCalibState?.(parsed.payload);
           }
         }
       };
@@ -396,6 +501,16 @@ export class PartnerWssRelayClient {
     const base = JSON.parse(serializePartnerMessage(msg)) as Record<string, unknown>;
     base.senderId = this.senderId;
     this.sendRawJson(JSON.stringify(base));
+  }
+
+  sendRemoteCommand(cmd: RemoteCalibCommand): void {
+    if (!this.connectedToBroker || this.ws?.readyState !== WebSocket.OPEN) return;
+    const envelope: Record<string, unknown> = {
+      type: 'remoteCmd',
+      senderId: this.senderId,
+      ...cmd,
+    };
+    this.sendRawJson(JSON.stringify(envelope));
   }
 
   private sendRawJson(json: string): void {

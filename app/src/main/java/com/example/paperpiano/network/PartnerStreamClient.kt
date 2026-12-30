@@ -67,12 +67,13 @@ class PartnerStreamClient {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 8_000
         private const val READ_TIMEOUT_MS = 65_000
-        private const val MAX_WS_PAYLOAD_BYTES = 65_536
+        private const val MAX_WS_PAYLOAD_BYTES = 131_072
     }
 
     fun startPairing(
         scope: CoroutineScope,
         onStateChange: (PartnerLinkState, String) -> Unit,
+        onRemoteCommand: (String) -> Unit = {},
     ): String {
         disconnect()
         val code = (10000 + random.nextInt(90000)).toString()
@@ -87,7 +88,7 @@ class PartnerStreamClient {
             for ((host, port, path) in brokers) {
                 if (!isActive) break
                 try {
-                    runWssMqttSession(host, port, path, code, queue, onStateChange)
+                    runWssMqttSession(host, port, path, code, queue, onStateChange, onRemoteCommand)
                     connectedOnce = true
                     break
                 } catch (ce: CancellationException) {
@@ -112,6 +113,7 @@ class PartnerStreamClient {
         code: String,
         queue: Channel<String>,
         onStateChange: (PartnerLinkState, String) -> Unit,
+        onRemoteCommand: (String) -> Unit,
     ) {
         val plainSocket = Socket()
         plainSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
@@ -177,6 +179,8 @@ class PartnerStreamClient {
                                     updateState(PartnerLinkState.PAIRED, onStateChange)
                                 } else if (json.contains("\"type\":\"ack\"")) {
                                     updateState(PartnerLinkState.PAIRED, onStateChange)
+                                } else if (json.contains("\"type\":\"remoteCmd\"")) {
+                                    runCatching { onRemoteCommand(json) }
                                 }
                             }
                         }
@@ -251,6 +255,10 @@ class PartnerStreamClient {
 
     fun sendSustain(enabled: Boolean) {
         enqueueSafely("""{"type":"sustain","enabled":$enabled,"senderId":"$senderId"}""")
+    }
+
+    fun sendCalibState(jsonBodyWithoutClosingBrace: String) {
+        enqueueSafely("""$jsonBodyWithoutClosingBrace,"senderId":"$senderId"}""")
     }
 
     fun disconnect() {
@@ -333,15 +341,22 @@ class PartnerStreamClient {
     }
 
     private fun writeMaskedFrame(out: OutputStream, firstByte: Int, data: ByteArray) {
-        if (data.size > 65535) return
+        if (data.size > MAX_WS_PAYLOAD_BYTES) return
         val mask = ByteArray(4).also { random.nextBytes(it) }
         out.write(firstByte)
         when {
             data.size <= 125 -> out.write(0x80 or data.size)
-            else -> {
+            data.size <= 65535 -> {
                 out.write(0x80 or 126)
                 out.write((data.size shr 8) and 0xFF)
                 out.write(data.size and 0xFF)
+            }
+            else -> {
+                out.write(0x80 or 127)
+                val len64 = data.size.toLong()
+                for (shift in 56 downTo 0 step 8) {
+                    out.write(((len64 shr shift) and 0xFFL).toInt())
+                }
             }
         }
         out.write(mask)
