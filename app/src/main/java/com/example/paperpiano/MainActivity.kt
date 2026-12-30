@@ -82,6 +82,7 @@ class MainActivity : ComponentActivity() {
     private var quadCorners by mutableStateOf<List<Point2f>>(emptyList())
     private var autoArucoEnabled by mutableStateOf(true)
     private var visibleMarkerIds by mutableStateOf<Set<Int>>(emptySet())
+    private var linesLocked by mutableStateOf(false)
     private var cameraAspectRatio by mutableFloatStateOf(16f / 9f)
     private var autoMirrorEnabled by mutableStateOf(true)
     private var mirrorX by mutableStateOf(false)
@@ -108,6 +109,9 @@ class MainActivity : ComponentActivity() {
 
     @Volatile
     private var latestLumaSnapshot: LumaSnapshot? = null
+
+    private val mapperLock = Any()
+    private val activeMidiMirror = HashSet<Int>()
 
     private var arucoFrameSkip = 0
     private var frameCounter = 0
@@ -187,55 +191,67 @@ class MainActivity : ComponentActivity() {
         refreshInstalledSoundFonts()
 
         handTracker = HandTracker(this) { tips ->
-            val lumaFrame = latestLumaSnapshot
-            val nowMs = System.currentTimeMillis()
-            val enrichedTips = tips.map { tip ->
-                val shadow = if (lumaFrame != null) {
-                    measureFingertipShadowContact(lumaFrame, tip.xNorm, tip.yNorm)
-                } else {
-                    0.35f
+            try {
+                val lumaFrame = latestLumaSnapshot
+                val nowMs = System.currentTimeMillis()
+                val enrichedTips = tips.map { tip ->
+                    val shadow = if (lumaFrame != null) {
+                        measureFingertipShadowContact(lumaFrame, tip.xNorm, tip.yNorm)
+                    } else {
+                        0.30f
+                    }
+                    tip.copy(shadowContact = shadow)
                 }
-                tip.copy(shadowContact = shadow)
-            }
-            latestFingertips = enrichedTips
 
-            val mappedSamples = enrichedTips.mapNotNull { tip ->
-                val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
-                FingerKeyboardSample(
-                    fingerId = tip.fingerId,
-                    u = kbPt.x,
-                    v = kbPt.y,
-                    z = -tip.zDepth,
-                    knuckleDip = tip.knuckleDip,
-                    shadowContact = tip.shadowContact,
-                    timestampMs = tip.timestampMs,
-                )
-            }
-            val tapStrength = if (micTriggerEnabled) acousticMonitor.recentTapStrength(nowMs) else 0f
-            val (events, consumedMicTap) = keyboardMapper.processFrame(mappedSamples, tapStrength)
-            if (consumedMicTap) {
-                acousticMonitor.consumeTap()
-            }
-            val hadActive = activeMidiNotes.isNotEmpty()
-            val updatedActive = activeMidiNotes.toMutableSet()
-            for (ev in events) {
-                when (ev) {
-                    is NoteEvent.NoteOn -> {
-                        audioEngine.noteOn(ev.midi, ev.velocity)
-                        partnerStream.sendNoteOn(ev.midi, ev.velocity)
-                        updatedActive.add(ev.midi)
-                    }
-                    is NoteEvent.NoteOff -> {
-                        audioEngine.noteOff(ev.midi)
-                        partnerStream.sendNoteOff(ev.midi)
-                        updatedActive.remove(ev.midi)
-                    }
+                val mappedSamples = enrichedTips.mapNotNull { tip ->
+                    val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
+                    FingerKeyboardSample(
+                        fingerId = tip.fingerId,
+                        u = kbPt.x,
+                        v = kbPt.y,
+                        z = -tip.zDepth,
+                        knuckleDip = tip.knuckleDip,
+                        shadowContact = tip.shadowContact,
+                        timestampMs = tip.timestampMs,
+                    )
                 }
+
+                val snapshotActiveNotes: Set<Int>
+                synchronized(mapperLock) {
+                    val tapStrength = if (micTriggerEnabled) acousticMonitor.recentTapStrength(nowMs) else 0f
+                    val (events, consumedMicTap) = keyboardMapper.processFrame(mappedSamples, tapStrength)
+                    if (consumedMicTap) {
+                        acousticMonitor.consumeTap()
+                    }
+                    val hadActive = activeMidiMirror.isNotEmpty()
+                    for (ev in events) {
+                        when (ev) {
+                            is NoteEvent.NoteOn -> {
+                                audioEngine.noteOn(ev.midi, ev.velocity)
+                                partnerStream.sendNoteOn(ev.midi, ev.velocity)
+                                activeMidiMirror.add(ev.midi)
+                            }
+                            is NoteEvent.NoteOff -> {
+                                audioEngine.noteOff(ev.midi)
+                                partnerStream.sendNoteOff(ev.midi)
+                                activeMidiMirror.remove(ev.midi)
+                            }
+                        }
+                    }
+                    if (hadActive && activeMidiMirror.isEmpty()) {
+                        partnerStream.sendAllNotesOff()
+                    }
+                    snapshotActiveNotes = activeMidiMirror.toSet()
+                }
+
+                // Always update Jetpack Compose mutableState on the Main/UI thread!
+                runOnUiThread {
+                    latestFingertips = enrichedTips
+                    activeMidiNotes = snapshotActiveNotes
+                }
+            } catch (_: Throwable) {
+                // Keep hand-tracking callback resilient against transient errors
             }
-            if (hadActive && updatedActive.isEmpty()) {
-                partnerStream.sendAllNotesOff()
-            }
-            activeMidiNotes = updatedActive
         }
 
         cameraPipeline = CameraPipeline(
@@ -277,6 +293,7 @@ class MainActivity : ComponentActivity() {
                                 val updatedCorners = if (res.updated) arucoHomography.corners else null
                                 runOnUiThread {
                                     visibleMarkerIds = res.visibleMarkerIds
+                                    linesLocked = res.linesLocked
                                     if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
                                         setMirrorState(
                                             newX = activeMirrorX xor res.requestFlipX,
@@ -350,6 +367,7 @@ class MainActivity : ComponentActivity() {
                 },
                 autoArucoEnabled = autoArucoEnabled,
                 visibleMarkerIds = visibleMarkerIds,
+                linesLocked = linesLocked,
                 onToggleAutoAruco = {
                     val next = !autoArucoEnabled
                     autoArucoEnabled = next
@@ -357,9 +375,11 @@ class MainActivity : ComponentActivity() {
                         isLocked = false
                         arucoHomography.isLocked = false
                         arucoHomography.resetMemory()
+                        linesLocked = false
                         cameraPipeline.setFocusAndExposureLock(false)
                     } else {
                         visibleMarkerIds = emptySet()
+                        linesLocked = false
                     }
                 },
                 onResetCalibration = {
@@ -368,6 +388,7 @@ class MainActivity : ComponentActivity() {
                     arucoHomography.resetMemory()
                     autoArucoEnabled = true
                     visibleMarkerIds = emptySet()
+                    linesLocked = false
                     arucoHomography.updateManualCorners(defaultQuadCorners)
                     quadCorners = arucoHomography.corners
                     cameraPipeline.setFocusAndExposureLock(false)
@@ -641,10 +662,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        if (activeMidiNotes.isNotEmpty()) {
-            activeMidiNotes = emptySet()
-            partnerStream.sendAllNotesOff()
+        synchronized(mapperLock) {
+            val stopEvents = keyboardMapper.resetAllActive()
+            for (ev in stopEvents) {
+                if (ev is NoteEvent.NoteOff) {
+                    audioEngine.noteOff(ev.midi)
+                }
+            }
+            if (activeMidiMirror.isNotEmpty()) {
+                activeMidiMirror.clear()
+                partnerStream.sendAllNotesOff()
+            }
         }
+        activeMidiNotes = emptySet()
     }
 
     override fun onResume() {
@@ -711,8 +741,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureLumaSnapshot(bitmap: Bitmap): LumaSnapshot {
-        val sw = 160
-        val sh = 90
+        val sw = 320
+        val sh = 180
         val scaled = Bitmap.createScaledBitmap(bitmap, sw, sh, false)
         val pixels = IntArray(sw * sh)
         scaled.getPixels(pixels, 0, sw, 0, 0, sw, sh)
@@ -729,16 +759,17 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun measureFingertipShadowContact(frame: LumaSnapshot, xNorm: Float, yNorm: Float): Float {
-        val cx = (xNorm * frame.width).toInt().coerceIn(3, frame.width - 4)
-        val cy = (yNorm * frame.height).toInt().coerceIn(3, frame.height - 4)
+        val cx = (xNorm * frame.width).toInt().coerceIn(5, frame.width - 6)
+        val cy = (yNorm * frame.height).toInt().coerceIn(5, frame.height - 6)
 
+        // Tight contact halo right around the fingertip pad (avoids adjacent printed key lines)
         var minContact = 1.0f
         var sumContact = 0f
         var contactCount = 0
-        for (dy in -3..2) {
+        for (dy in -3..3) {
             for (dx in -3..3) {
                 val distSq = dx * dx + dy * dy
-                if (distSq in 2..10) {
+                if (distSq in 2..9) {
                     val v = frame.luma[(cy + dy) * frame.width + (cx + dx)]
                     if (v < minContact) minContact = v
                     sumContact += v
@@ -750,10 +781,10 @@ class MainActivity : ComponentActivity() {
 
         val refSamples = FloatArray(32)
         var refCount = 0
-        for (dy in -8..8 step 2) {
-            for (dx in -8..8 step 2) {
+        for (dy in -10..10 step 2) {
+            for (dx in -10..10 step 2) {
                 val distSq = dx * dx + dy * dy
-                if (distSq in 36..85 && refCount < refSamples.size) {
+                if (distSq in 45..110 && refCount < refSamples.size) {
                     val px = (cx + dx).coerceIn(0, frame.width - 1)
                     val py = (cy + dy).coerceIn(0, frame.height - 1)
                     refSamples[refCount++] = frame.luma[py * frame.width + px]
@@ -762,11 +793,11 @@ class MainActivity : ComponentActivity() {
         }
         if (refCount == 0) return 0f
         refSamples.sort(0, refCount)
-        val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.22f)
+        val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.24f)
 
         val peakDarkening = ((paperRef - minContact) / paperRef).coerceIn(0f, 1f)
         val meanDarkening = ((paperRef - avgContact) / paperRef).coerceIn(0f, 1f)
-        return (peakDarkening * 0.65f + meanDarkening * 0.35f).coerceIn(0f, 1f)
+        return (peakDarkening * 0.55f + meanDarkening * 0.45f).coerceIn(0f, 1f)
     }
 
     private fun requestPermissionsAndBind() {

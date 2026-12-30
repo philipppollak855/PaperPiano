@@ -29,22 +29,15 @@ sealed interface NoteEvent {
 }
 
 /**
- * Modul B & C: Millimetergenaues 61-Tasten-Mapping (C2=36 bis C7=96, 36 weiße + 25 schwarze Tasten)
- * inkl. echter Klavier-Halbton-Offsets (identisch zum gedruckten SVG-Bogen!) sowie präziser
- * Einzel- und Akkord-Haltedauer-Erkennung:
- * 1) Schatten-Kontakt (Fingerspitze trifft ihren eigenen Schatten auf dem Papier)
- * 2) Finger-Abwärtsimpuls & statischer Haltedruck (auch für leise gehaltene 2./3. Akkordtöne)
- * 3) Akustischer Mikrofon-Tap (Tisch-Klopfen über AudioRecord-Transienten-Detektor, bis zu 6-stimmige Akkorde)
- * 4) Tasten-Hysterese & Auslöse-Stabilisierung: Gehaltene Töne bleiben exakt so lange aktiv,
- *    wie der Finger auf der Taste ruht, und brechen bei kurzem Tracking-Flackern nicht ab.
+ * Modul B & C: Millimetergenaues 61-Tasten-Mapping (C2=36 bis C7=96) mit handgrößen-normierter
+ * Fingerdruck-, Schatten- und Mikrofon-Tap-Erkennung (inkl. Schwarze-Tasten-Ausgleich & Akkord-Haltedauer).
  */
 class KeyboardMapper(
-    private val debounceMs: Long = 65L,
+    private val debounceMs: Long = 60L,
     private val maxPolyphony: Int = 10,
 ) {
     private val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
     private val blackSemitones = setOf(1, 3, 6, 8, 10)
-    // Exact black-key center offsets matching PrintableTemplateView / keyboardGeometry.ts
     private val blackOffsetBySemitone = mapOf(
         1 to -0.05f, // C#
         3 to 0.05f,  // D#
@@ -84,19 +77,31 @@ class KeyboardMapper(
     private val states = HashMap<Int, FingerState>()
     private val heldFingersByMidi = HashMap<Int, MutableSet<Int>>()
 
+    @Volatile
     var sensitivity: Float = 0.55f
+
+    @Volatile
     var micTriggerEnabled: Boolean = true
 
     companion object {
-        // Hysteresis margin (~25% of one white key width) so held notes don't drop from 1mm finger roll
-        private const val KEY_EDGE_HYSTERESIS_U = 0.007f
+        private const val KEY_EDGE_HYSTERESIS_U = 0.0065f
         private const val KEY_EDGE_HYSTERESIS_V = 0.045f
         private const val MIN_NOTE_HOLD_MS = 45L
-        private const val MISSING_FINGER_GRACE_MS = 120L
+        private const val MISSING_FINGER_GRACE_MS = 140L
         private const val RELEASE_CONFIRM_FRAMES = 3
     }
 
     fun midiToName(midi: Int): String = "${noteNames[midi % 12]}${(midi / 12) - 1}"
+
+    fun resetAllActive(): List<NoteEvent> {
+        val events = ArrayList<NoteEvent>()
+        for (midi in heldFingersByMidi.keys.toList()) {
+            events.add(NoteEvent.NoteOff(midi))
+        }
+        heldFingersByMidi.clear()
+        states.clear()
+        return events
+    }
 
     fun hitTest(u: Float, v: Float): KeySpec? {
         if (u < 0f || u > 1f || v < 0f || v > 1f) return null
@@ -109,7 +114,6 @@ class KeyboardMapper(
         return whiteKeys[idx]
     }
 
-    /** Checks whether a finger is still within its currently held key including edge hysteresis. */
     private fun isStillInsideHeldKey(midi: Int, u: Float, v: Float): Boolean {
         val k = keyByMidi[midi] ?: return false
         if (u < -0.02f || u > 1.02f || v < -0.04f || v > 1.06f) return false
@@ -117,7 +121,6 @@ class KeyboardMapper(
             return u in (k.u0 - KEY_EDGE_HYSTERESIS_U)..(k.u1 + KEY_EDGE_HYSTERESIS_U) &&
                 v <= (k.v1 + KEY_EDGE_HYSTERESIS_V)
         }
-        // White key: allow slight roll near borders, unless finger moves decisively onto an adjacent black key
         val insideWhite = u in (k.u0 - KEY_EDGE_HYSTERESIS_U)..(k.u1 + KEY_EDGE_HYSTERESIS_U)
         if (!insideWhite) return false
         if (v < blackHeight - KEY_EDGE_HYSTERESIS_V) {
@@ -131,10 +134,6 @@ class KeyboardMapper(
         return true
     }
 
-    /**
-     * Processes one frame of fingertip samples + recent acoustic desk-tap strength.
-     * Returns (noteEvents, consumedAcousticTap).
-     */
     fun processFrame(
         samples: List<FingerKeyboardSample>,
         acousticTapStrength: Float,
@@ -144,14 +143,14 @@ class KeyboardMapper(
         var consumedMicTap = false
         val frameNowMs = samples.maxOfOrNull { it.timestampMs } ?: System.currentTimeMillis()
 
-        // Calibrated thresholds driven intuitively by sensitivity (0.1 = strict, 0.55 = balanced, 1.0 = light)
+        // Scale-invariant thresholds driven smoothly by sensitivity (0.1 = strict, 0.55 = default, 1.0 = light)
         val s = sensitivity.coerceIn(0.1f, 1.0f)
-        val shadowTouchThreshold = 0.55f - s * 0.23f      // 0.53 (strict) -> 0.42 (default) -> 0.32 (light)
-        val shadowReleaseThreshold = shadowTouchThreshold - 0.16f
-        val shadowDeltaThreshold = 0.19f - s * 0.085f     // Required shadow darkening vs hover baseline
-        val dipDeltaThreshold = 0.045f - s * 0.020f       // Downward finger flex delta relative to hover
-        val minDownwardVel = 0.24f - s * 0.13f            // Minimum downward speed for dynamic tap
-        val micThreshold = 0.40f - s * 0.22f              // 0.38 (strict) -> 0.28 (default) -> 0.18 (light)
+        val dipDeltaThreshold = 0.24f - s * 0.13f          // 0.23 (strict) -> 0.17 (default) -> 0.11 (light)
+        val minDownwardVel = 1.15f - s * 0.65f             // Hand-scale-normalized downward impulse speed
+        val shadowTouchThreshold = 0.50f - s * 0.22f       // 0.48 (strict) -> 0.38 (default) -> 0.28 (light)
+        val shadowReleaseThreshold = shadowTouchThreshold - 0.15f
+        val shadowDeltaThreshold = 0.15f - s * 0.07f
+        val micThreshold = 0.38f - s * 0.20f
         val hasMicTap = micTriggerEnabled && acousticTapStrength >= micThreshold
 
         data class Candidate(
@@ -176,7 +175,7 @@ class KeyboardMapper(
                     lastDip = sample.knuckleDip,
                     lastDipVel = 0f,
                     smoothShadow = sample.shadowContact,
-                    baselineShadow = min(sample.shadowContact, 0.35f),
+                    baselineShadow = min(sample.shadowContact, 0.32f),
                     lastU = sample.u,
                     lastV = sample.v,
                     lastTimeMs = sample.timestampMs,
@@ -193,16 +192,15 @@ class KeyboardMapper(
             }
 
             prev.missingSinceMs = 0L
-            val dtSec = max(0.008f, (sample.timestampMs - prev.lastTimeMs) / 1000f)
+            val dtSec = max(0.010f, (sample.timestampMs - prev.lastTimeMs) / 1000f)
 
-            // Adaptive position smoothing: crisp on fast jumps, rock-solid when holding a key
+            // Responsive position smoothing: snappy on jumps, steady when pressing/holding a key
             val rawMove = abs(sample.u - prev.smoothU) + abs(sample.v - prev.smoothV)
-            val posAlpha = if (rawMove > 0.025f) 0.72f else 0.45f
+            val posAlpha = if (rawMove > 0.020f) 0.78f else 0.50f
             val nextU = prev.smoothU * (1f - posAlpha) + sample.u * posAlpha
             val nextV = prev.smoothV * (1f - posAlpha) + sample.v * posAlpha
 
-            // Low-pass filter MediaPipe landmark jitter & shadow noise
-            val nextSmoothDip = prev.smoothDip * 0.48f + sample.knuckleDip * 0.52f
+            val nextSmoothDip = prev.smoothDip * 0.42f + sample.knuckleDip * 0.58f
             val nextSmoothShadow = prev.smoothShadow * 0.45f + sample.shadowContact * 0.55f
 
             val dipVel = (nextSmoothDip - prev.lastDip) / dtSec
@@ -212,19 +210,24 @@ class KeyboardMapper(
             val shadowDelta = nextSmoothShadow - prev.baselineShadow
             val dipDelta = nextSmoothDip - prev.baselineDip
             val key = hitTest(nextU, nextV)
+            val onBlackKey = key?.isBlack == true
 
-            // Determine if finger is physically resting on the printed key
-            val strongShadowContact =
-                nextSmoothShadow >= shadowTouchThreshold && shadowDelta >= shadowDeltaThreshold * 0.65f
+            // Physical contact indicator (shadow on white keys, or strong dip flexion on black keys)
+            val strongContact = if (onBlackKey) {
+                dipDelta >= dipDeltaThreshold * 0.85f
+            } else {
+                (nextSmoothShadow >= shadowTouchThreshold && shadowDelta >= shadowDeltaThreshold * 0.55f) ||
+                    dipDelta >= dipDeltaThreshold * 1.15f
+            }
 
-            if (strongShadowContact) {
+            if (strongContact) {
                 prev.touchHoldFrames = min(15, prev.touchHoldFrames + 1)
             } else {
                 prev.touchHoldFrames = 0
-                // Adapt resting hover baseline ONLY while finger is clearly NOT holding a key
                 if (prev.activeMidi == null) {
-                    prev.baselineDip = prev.baselineDip * 0.92f + nextSmoothDip * 0.08f
-                    prev.baselineShadow = prev.baselineShadow * 0.90f + min(nextSmoothShadow, 0.44f) * 0.10f
+                    // Gently track hover baseline when finger is relaxed above keys
+                    prev.baselineDip = prev.baselineDip * 0.91f + nextSmoothDip * 0.09f
+                    prev.baselineShadow = prev.baselineShadow * 0.90f + min(nextSmoothShadow, 0.42f) * 0.10f
                 }
             }
 
@@ -233,67 +236,60 @@ class KeyboardMapper(
             if (prevMidi != null) {
                 val heldMs = sample.timestampMs - prev.holdStartMs
                 val stayedOnKey = isStillInsideHeldKey(prevMidi, nextU, nextV)
+                val prevKeyIsBlack = keyByMidi[prevMidi]?.isBlack == true
 
-                // Release threshold adapts slightly to the contact level recorded when this note was pressed
                 val adaptiveReleaseShadow = max(shadowReleaseThreshold, prev.pressShadowAnchor - 0.22f)
-                val clearlyLifted = nextSmoothShadow < adaptiveReleaseShadow &&
-                    dipDelta < dipDeltaThreshold * 0.40f
-                val fastLiftOff = dipVel < -minDownwardVel * 1.55f &&
-                    nextSmoothShadow < shadowTouchThreshold - 0.05f
+                val dipReleased = dipDelta < dipDeltaThreshold * 0.35f &&
+                    (prev.pressDipAnchor - nextSmoothDip) > dipDeltaThreshold * 0.35f
+                val shadowReleased = prevKeyIsBlack || nextSmoothShadow < adaptiveReleaseShadow
+                val clearlyLifted = dipReleased && shadowReleased
+                val fastLiftOff = dipVel < -minDownwardVel * 1.25f
 
                 if (!stayedOnKey) {
-                    // Finger slid decisively onto another key or off the keyboard -> release immediately
                     releaseFinger(sample.fingerId, prevMidi, events)
                     prev.activeMidi = null
                     prev.releaseGraceFrames = 0
                 } else if (heldMs >= MIN_NOTE_HOLD_MS && (clearlyLifted || fastLiftOff)) {
                     prev.releaseGraceFrames++
-                    // Fast deliberate pull-up releases immediately; gentle lift confirms over 3 frames (~50ms)
-                    // so sustained notes/chords never cut out from a 1-frame shadow or landmark glitch!
                     if (fastLiftOff || prev.releaseGraceFrames >= RELEASE_CONFIRM_FRAMES) {
                         releaseFinger(sample.fingerId, prevMidi, events)
                         prev.activeMidi = null
                         prev.releaseGraceFrames = 0
                     }
                 } else {
-                    // Finger is still firmly resting on the key -> keep holding note!
                     prev.releaseGraceFrames = 0
                 }
             }
 
-            // ── STRIKE & LEGATO/CHORD TRIGGER EVALUATION ──
+            // ── STRIKE & CHORD TRIGGER EVALUATION ──
             val elapsed = sample.timestampMs - prev.lastTriggerMs
-            if (prev.activeMidi == null && key != null && elapsed >= debounceMs && lateralSpeed < 2.4f) {
-                // 1a. Dynamic Visual Tap (downward press + contact shadow)
-                val hasDownwardPress =
-                    (dipVel >= minDownwardVel || decel >= minDownwardVel * 1.15f) &&
-                    dipDelta >= dipDeltaThreshold * 0.50f
+            if (prev.activeMidi == null && key != null && elapsed >= debounceMs && lateralSpeed < 2.6f) {
+                // 1a. Crisp downward finger press (works reliably on BOTH white and black keys!)
+                val hasDownwardImpulse =
+                    (dipVel >= minDownwardVel || decel >= minDownwardVel * 1.05f) &&
+                    dipDelta >= dipDeltaThreshold * 0.55f
 
-                val visualShadowOk = if (micTriggerEnabled) {
-                    nextSmoothShadow >= shadowTouchThreshold + 0.06f &&
-                        shadowDelta >= shadowDeltaThreshold * 0.90f &&
-                        prev.touchHoldFrames >= 1
-                } else {
-                    strongShadowContact
-                }
+                // 1b. Strong direct dip press even with quiet touch (doesn't require a loud table knock!)
+                val strongDipStrike =
+                    dipDelta >= dipDeltaThreshold * 1.10f &&
+                    (dipVel >= minDownwardVel * 0.45f || decel >= minDownwardVel * 0.55f)
 
-                // 1b. Confirmed Static / Legato Press (for gently pressing and holding a 2nd/3rd chord key without a loud knock)
+                // 1c. Shadow-assisted visual touch on white keys
+                val shadowConfirmedPress =
+                    !onBlackKey &&
+                    nextSmoothShadow >= shadowTouchThreshold &&
+                    shadowDelta >= shadowDeltaThreshold * 0.70f &&
+                    (hasDownwardImpulse || (prev.touchHoldFrames >= 2 && dipDelta >= dipDeltaThreshold * 0.45f))
+
+                // 1d. Confirmed steady chord press (gentle 2nd/3rd chord finger held down)
                 val steadyChordPress =
                     prev.touchHoldFrames >= 3 &&
-                    lateralSpeed < 0.55f &&
-                    nextSmoothShadow >= shadowTouchThreshold + 0.07f &&
-                    shadowDelta >= shadowDeltaThreshold &&
-                    dipDelta >= dipDeltaThreshold * 0.70f
+                    lateralSpeed < 0.60f &&
+                    dipDelta >= dipDeltaThreshold * 0.90f
 
-                if ((visualShadowOk && hasDownwardPress) || steadyChordPress) {
-                    val vel = if (steadyChordPress && !hasDownwardPress) {
-                        min(0.82f, 0.34f + nextSmoothShadow * 0.48f)
-                    } else {
-                        min(
-                            1f,
-                            0.36f + min(1f, (max(dipVel, decel) * 0.45f + nextSmoothShadow * 0.55f)) * 0.64f,
-                        )
-                    }
+                if (strongDipStrike || shadowConfirmedPress || (onBlackKey && hasDownwardImpulse) || steadyChordPress) {
+                    val impulseNorm = min(1f, max(dipVel, decel) / (minDownwardVel * 2.8f)).coerceIn(0f, 1f)
+                    val vel = min(1f, 0.38f + impulseNorm * 0.44f + nextSmoothShadow * 0.18f)
                     triggerFinger(
                         sample.fingerId,
                         key.midi,
@@ -305,10 +301,10 @@ class KeyboardMapper(
                         events,
                     )
                 } else if (hasMicTap) {
-                    // Collect candidates for acoustic desk-tap fusion (supports multi-finger chords)
-                    val contactScore = nextSmoothShadow * 1.35f + max(0f, shadowDelta) * 1.25f +
-                        max(0f, dipDelta) * 4.5f + max(0f, dipVel) * 0.45f
-                    if (nextSmoothShadow >= shadowReleaseThreshold * 0.75f || dipDelta >= 0.01f || dipVel >= 0.08f) {
+                    val contactScore = max(0f, dipDelta) * 2.8f +
+                        max(0f, dipVel) * 0.45f +
+                        (if (onBlackKey) 0.45f else nextSmoothShadow * 1.15f + max(0f, shadowDelta))
+                    if (dipDelta >= dipDeltaThreshold * 0.25f || dipVel >= minDownwardVel * 0.25f || nextSmoothShadow >= shadowReleaseThreshold * 0.8f) {
                         micCandidates.add(Candidate(sample, prev, key, contactScore))
                     }
                 }
@@ -325,13 +321,13 @@ class KeyboardMapper(
             prev.lastTimeMs = sample.timestampMs
         }
 
-        // 2. Acoustic Mic-Tap Resolution: supports up to 6 simultaneous chord fingers!
+        // 2. Acoustic Mic-Tap Fusion (up to 6 simultaneous chord fingers)
         if (hasMicTap && micCandidates.isNotEmpty()) {
             micCandidates.sortByDescending { it.score }
             val topScore = micCandidates.first().score
-            val winners = micCandidates.filter { it.score >= topScore * 0.68f }.take(6)
+            val winners = micCandidates.filter { it.score >= topScore * 0.65f }.take(6)
             for (winner in winners) {
-                val vel = min(1f, 0.38f + acousticTapStrength * 0.62f)
+                val vel = min(1f, 0.40f + acousticTapStrength * 0.60f)
                 triggerFinger(
                     winner.sample.fingerId,
                     winner.key.midi,
@@ -346,7 +342,7 @@ class KeyboardMapper(
             }
         }
 
-        // 3. Clean up fingers that left the camera frame (with brief 120ms occlusion grace for held chords)
+        // 3. Clean up fingers that left the camera frame (140ms occlusion grace for held chords)
         val iterator = states.entries.iterator()
         while (iterator.hasNext()) {
             val (id, st) = iterator.next()

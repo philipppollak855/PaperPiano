@@ -65,6 +65,7 @@ fun PaperPianoHud(
     onToggleLock: () -> Unit,
     autoArucoEnabled: Boolean,
     visibleMarkerIds: Set<Int>,
+    linesLocked: Boolean = false,
     onToggleAutoAruco: () -> Unit,
     onResetCalibration: () -> Unit,
     availableLenses: List<CameraLensOption>,
@@ -247,18 +248,20 @@ fun PaperPianoHud(
                 val p2 = camNormToViewPx(quadCorners[2].x, quadCorners[2].y, w, h, cameraAspectRatio)
                 val p3 = camNormToViewPx(quadCorners[3].x, quadCorners[3].y, w, h, cameraAspectRatio)
 
-                fun bilinear(u: Float, v: Float): Offset {
-                    val top = Offset(p0.x + (p1.x - p0.x) * u, p0.y + (p1.y - p0.y) * u)
-                    val bot = Offset(p3.x + (p2.x - p3.x) * u, p3.y + (p2.y - p3.y) * u)
-                    return Offset(top.x + (bot.x - top.x) * v, top.y + (bot.y - top.y) * v)
-                }
+                // Exact 3x3 projective homography matching ArucoHomography (no bilinear tilt distortion!)
+                val proj = computeUnitSquareProjective(p0, p1, p2, p3)
+                fun projectKey(u: Float, v: Float): Offset = proj(u, v)
 
                 keys.filter { !it.isBlack }.forEach { key ->
+                    val k0 = projectKey(key.u0, 0f)
+                    val k1 = projectKey(key.u1, 0f)
+                    val k2 = projectKey(key.u1, 1f)
+                    val k3 = projectKey(key.u0, 1f)
                     val path = Path().apply {
-                        moveTo(bilinear(key.u0, 0f).x, bilinear(key.u0, 0f).y)
-                        lineTo(bilinear(key.u1, 0f).x, bilinear(key.u1, 0f).y)
-                        lineTo(bilinear(key.u1, 1f).x, bilinear(key.u1, 1f).y)
-                        lineTo(bilinear(key.u0, 1f).x, bilinear(key.u0, 1f).y)
+                        moveTo(k0.x, k0.y)
+                        lineTo(k1.x, k1.y)
+                        lineTo(k2.x, k2.y)
+                        lineTo(k3.x, k3.y)
                         close()
                     }
                     val fill = if (key.midi in activeMidiNotes) Color(0xAA38BDF8) else Color(0x28FFFFFF)
@@ -267,11 +270,15 @@ fun PaperPianoHud(
                 }
 
                 keys.filter { it.isBlack }.forEach { key ->
+                    val k0 = projectKey(key.u0, 0f)
+                    val k1 = projectKey(key.u1, 0f)
+                    val k2 = projectKey(key.u1, key.v1)
+                    val k3 = projectKey(key.u0, key.v1)
                     val path = Path().apply {
-                        moveTo(bilinear(key.u0, 0f).x, bilinear(key.u0, 0f).y)
-                        lineTo(bilinear(key.u1, 0f).x, bilinear(key.u1, 0f).y)
-                        lineTo(bilinear(key.u1, key.v1).x, bilinear(key.u1, key.v1).y)
-                        lineTo(bilinear(key.u0, key.v1).x, bilinear(key.u0, key.v1).y)
+                        moveTo(k0.x, k0.y)
+                        lineTo(k1.x, k1.y)
+                        lineTo(k2.x, k2.y)
+                        lineTo(k3.x, k3.y)
                         close()
                     }
                     val fill = if (key.midi in activeMidiNotes) Color(0xCCF59E0B) else Color(0xAE090C12)
@@ -401,6 +408,7 @@ fun PaperPianoHud(
             ) {
                 val markerText = when {
                     isLocked -> "Fixiert"
+                    autoArucoEnabled && linesLocked -> "Marker ${visibleMarkerIds.size}/4 + Linien"
                     autoArucoEnabled -> "Marker ${visibleMarkerIds.size}/4"
                     else -> "Manuell"
                 }
@@ -1328,3 +1336,63 @@ private fun isPointInsideQuad(x: Float, y: Float, quad: List<Point2f>): Boolean 
     }
     return inside
 }
+
+/**
+ * Exact closed-form 3x3 projective homography mapping unit square (0,0)-(1,0)-(1,1)-(0,1)
+ * onto screen quad (p0, p1, p2, p3). Matches OpenCV's Calib3d.findHomography identically so
+ * drawn keys align with printed paper lines and finger hit-testing at any camera tilt angle.
+ */
+private fun computeUnitSquareProjective(
+    p0: Offset,
+    p1: Offset,
+    p2: Offset,
+    p3: Offset,
+): (Float, Float) -> Offset {
+    val x0 = p0.x.toDouble()
+    val y0 = p0.y.toDouble()
+    val x1 = p1.x.toDouble()
+    val y1 = p1.y.toDouble()
+    val x2 = p2.x.toDouble()
+    val y2 = p2.y.toDouble()
+    val x3 = p3.x.toDouble()
+    val y3 = p3.y.toDouble()
+
+    val dx1 = x1 - x2
+    val dy1 = y1 - y2
+    val dx2 = x3 - x2
+    val dy2 = y3 - y2
+    val sx = x0 - x1 + x2 - x3
+    val sy = y0 - y1 + y2 - y3
+    val det = dx1 * dy2 - dx2 * dy1
+
+    if (kotlin.math.abs(det) < 1e-6) {
+        return { u, v ->
+            val topX = p0.x + (p1.x - p0.x) * u
+            val topY = p0.y + (p1.y - p0.y) * u
+            val botX = p3.x + (p2.x - p3.x) * u
+            val botY = p3.y + (p2.y - p3.y) * u
+            Offset(topX + (botX - topX) * v, topY + (botY - topY) * v)
+        }
+    }
+
+    val g = (sx * dy2 - sy * dx2) / det
+    val h = (dx1 * sy - dy1 * sx) / det
+    val a = x1 - x0 + g * x1
+    val b = x3 - x0 + h * x3
+    val c = x0
+    val d = y1 - y0 + g * y1
+    val e = y3 - y0 + h * y3
+    val f = y0
+
+    return { u, v ->
+        val ud = u.toDouble()
+        val vd = v.toDouble()
+        val denom = g * ud + h * vd + 1.0
+        if (kotlin.math.abs(denom) < 1e-6) {
+            p0
+        } else {
+            Offset(((a * ud + b * vd + c) / denom).toFloat(), ((d * ud + e * vd + f) / denom).toFloat())
+        }
+    }
+}
+
