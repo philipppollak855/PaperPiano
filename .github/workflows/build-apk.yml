@@ -62,10 +62,17 @@ jobs:
             -PappVersionName=1.0.${{ github.run_number }} \
             -PgithubRepo=${{ github.repository }}
 
-      - name: APK direkt (ungezippt) als Artifact hochladen
+      - name: APK sauber benennen (PaperPiano-CV-v1.0.<Build>.apk)
+        run: |
+          APK_NAME="PaperPiano-CV-v1.0.${{ github.run_number }}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK_NAME"
+          echo "APK_NAME=$APK_NAME" >> "$GITHUB_ENV"
+
+      - name: APK direkt (ungezippt) mit sauberem Download-Namen hochladen
         uses: actions/upload-artifact@v7
         with:
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: PaperPiano-CV-v1.0.${{ github.run_number }}
+          path: ${{ env.APK_NAME }}
           archive: false
           if-no-files-found: error
 
@@ -74,9 +81,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="v1.0.${{ github.run_number }}"
-          cp app/build/outputs/apk/debug/app-debug.apk PaperPianoCV-latest.apk
-          printf '{"versionCode":%s,"versionName":"1.0.%s","tag":"%s"}\n' "${{ github.run_number }}" "${{ github.run_number }}" "$TAG" > version.json
-          gh release create "$TAG" PaperPianoCV-latest.apk version.json \
+          printf '{"versionCode":%s,"versionName":"1.0.%s","tag":"%s","apkName":"%s"}\n' "${{ github.run_number }}" "${{ github.run_number }}" "$TAG" "$APK_NAME" > version.json
+          gh release create "$TAG" "$APK_NAME" version.json \
             --title "PaperPiano CV $TAG" \
-            --notes "Automatischer APK-Build #$TAG (In-App-Update bereit)." \
-            --latest || gh release upload "$TAG" PaperPianoCV-latest.apk version.json --clobber
+            --notes "PaperPiano CV $TAG — 60-FPS Mehr-Finger-Erkennung, 3D-Handflächen-Referenz, Linien- & Marker-Kalibrierung, neues App-Icon." \
+            --latest || gh release upload "$TAG" "$APK_NAME" version.json --clobber

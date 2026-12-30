@@ -364,6 +364,11 @@ class NativeAudioEngine {
     }
 }
 
+data class AcousticTapEvent(
+    val strength: Float,
+    val timestampMs: Long,
+)
+
 class AcousticTapMonitor {
     @Volatile
     var latestPeak: Float = 0f
@@ -381,14 +386,24 @@ class AcousticTapMonitor {
     private var record: AudioRecord? = null
     private var job: Job? = null
 
-    fun recentTapStrength(nowMs: Long, windowMs: Long = 80L): Float {
+    fun recentTapStrength(nowMs: Long, windowMs: Long = 65L): Float {
         return if (nowMs - heldTapTimestampMs <= windowMs) heldTapStrength else 0f
+    }
+
+    fun recentTapEvent(nowMs: Long, windowMs: Long = 65L): AcousticTapEvent? {
+        val ts = heldTapTimestampMs
+        val str = heldTapStrength
+        return if (ts > 0L && str > 0f && nowMs - ts <= windowMs) {
+            AcousticTapEvent(str, ts)
+        } else {
+            null
+        }
     }
 
     fun consumeTap() {
         heldTapStrength = 0f
         heldTapTimestampMs = 0L
-        suppressUntilMs = System.currentTimeMillis() + 55L
+        suppressUntilMs = System.currentTimeMillis() + 35L
     }
 
     @SuppressLint("MissingPermission")
@@ -399,7 +414,7 @@ class AcousticTapMonitor {
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(2048)
+        ).coerceAtLeast(1024)
 
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
@@ -435,7 +450,8 @@ class AcousticTapMonitor {
         }
 
         job = scope.launch(Dispatchers.IO) {
-            val buffer = ShortArray(256)
+            // 128 samples @ 44.1 kHz = 2.9 ms ultra-low-latency tap timestamping!
+            val buffer = ShortArray(128)
             var noiseFloor = 0.015f
             var prevSample = 0f
             while (isActive) {
@@ -452,20 +468,20 @@ class AcousticTapMonitor {
                         prevSample = s
                     }
 
-                    val transientScore = (peak * 0.55f + highFreqEnergy * 0.45f).coerceIn(0f, 1f)
+                    val transientScore = (peak * 0.50f + highFreqEnergy * 0.50f).coerceIn(0f, 1f)
                     latestPeak = transientScore
 
                     val nowMs = System.currentTimeMillis()
-                    val isSharpTap = transientScore > (noiseFloor * 2.4f + 0.025f)
+                    val isSharpTap = transientScore > (noiseFloor * 2.35f + 0.022f)
                     if (isSharpTap && nowMs >= suppressUntilMs) {
-                        val normalizedTap = ((transientScore - noiseFloor) * 2.2f).coerceIn(0f, 1f)
-                        if (normalizedTap > heldTapStrength || nowMs - heldTapTimestampMs > 65L) {
+                        val normalizedTap = ((transientScore - noiseFloor) * 2.3f).coerceIn(0f, 1f)
+                        if (normalizedTap > heldTapStrength || nowMs - heldTapTimestampMs > 48L) {
                             heldTapStrength = normalizedTap
                             heldTapTimestampMs = nowMs
                         }
                     }
 
-                    val alpha = if (transientScore < noiseFloor) 0.12f else 0.018f
+                    val alpha = if (transientScore < noiseFloor) 0.14f else 0.02f
                     noiseFloor = (noiseFloor * (1f - alpha) + transientScore * alpha).coerceIn(0.008f, 0.35f)
                 }
             }

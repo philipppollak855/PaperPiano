@@ -196,7 +196,13 @@ class MainActivity : ComponentActivity() {
                 val nowMs = System.currentTimeMillis()
                 val enrichedTips = tips.map { tip ->
                     val shadow = if (lumaFrame != null) {
-                        measureFingertipShadowContact(lumaFrame, tip.xNorm, tip.yNorm)
+                        measureFingertipShadowGap(
+                            frame = lumaFrame,
+                            xNorm = tip.xNorm,
+                            yNorm = tip.yNorm,
+                            dipXNorm = tip.dipXNorm,
+                            dipYNorm = tip.dipYNorm,
+                        )
                     } else {
                         0.30f
                     }
@@ -211,6 +217,7 @@ class MainActivity : ComponentActivity() {
                         v = kbPt.y,
                         z = -tip.zDepth,
                         knuckleDip = tip.knuckleDip,
+                        isolatedDip = tip.isolatedDip,
                         shadowContact = tip.shadowContact,
                         timestampMs = tip.timestampMs,
                     )
@@ -218,8 +225,12 @@ class MainActivity : ComponentActivity() {
 
                 val snapshotActiveNotes: Set<Int>
                 synchronized(mapperLock) {
-                    val tapStrength = if (micTriggerEnabled) acousticMonitor.recentTapStrength(nowMs) else 0f
-                    val (events, consumedMicTap) = keyboardMapper.processFrame(mappedSamples, tapStrength)
+                    val tapEv = if (micTriggerEnabled) acousticMonitor.recentTapEvent(nowMs) else null
+                    val (events, consumedMicTap) = keyboardMapper.processFrame(
+                        samples = mappedSamples,
+                        acousticTapStrength = tapEv?.strength ?: 0f,
+                        acousticTapTimestampMs = tapEv?.timestampMs ?: 0L,
+                    )
                     if (consumedMicTap) {
                         acousticMonitor.consumeTap()
                     }
@@ -741,53 +752,97 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureLumaSnapshot(bitmap: Bitmap): LumaSnapshot {
-        val sw = 320
-        val sh = 180
-        val scaled = Bitmap.createScaledBitmap(bitmap, sw, sh, false)
-        val pixels = IntArray(sw * sh)
-        scaled.getPixels(pixels, 0, sw, 0, 0, sw, sh)
-        if (scaled !== bitmap) scaled.recycle()
+        // Fast direct stride sampling without allocating a scaled Bitmap per frame (keeps 50-60 FPS!)
+        val bw = bitmap.width
+        val bh = bitmap.height
+        val stride = (bw / 320).coerceAtLeast(1)
+        val sw = (bw / stride).coerceAtLeast(1)
+        val sh = (bh / stride).coerceAtLeast(1)
+        val rowBuf = IntArray(bw)
         val luma = FloatArray(sw * sh)
-        for (i in pixels.indices) {
-            val c = pixels[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        for (sy in 0 until sh) {
+            bitmap.getPixels(rowBuf, 0, bw, 0, sy * stride, bw, 1)
+            val rowOff = sy * sw
+            for (sx in 0 until sw) {
+                val c = rowBuf[sx * stride]
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                luma[rowOff + sx] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+            }
         }
         return LumaSnapshot(sw, sh, luma)
     }
 
-    private fun measureFingertipShadowContact(frame: LumaSnapshot, xNorm: Float, yNorm: Float): Float {
-        val cx = (xNorm * frame.width).toInt().coerceIn(5, frame.width - 6)
-        val cy = (yNorm * frame.height).toInt().coerceIn(5, frame.height - 6)
+    /**
+     * Directional Shadow-Gap Detector ahead of the fingertip pad:
+     * - Hovering finger: a bright paper strip sits directly ahead of the tip (2..4 px) before the cast shadow (5..10 px).
+     * - Touching finger: the bright paper gap vanishes completely as the fingertip merges with its contact shadow!
+     */
+    private fun measureFingertipShadowGap(
+        frame: LumaSnapshot,
+        xNorm: Float,
+        yNorm: Float,
+        dipXNorm: Float,
+        dipYNorm: Float,
+    ): Float {
+        val cx = (xNorm * frame.width).toInt().coerceIn(6, frame.width - 7)
+        val cy = (yNorm * frame.height).toInt().coerceIn(6, frame.height - 7)
 
-        // Tight contact halo right around the fingertip pad (avoids adjacent printed key lines)
-        var minContact = 1.0f
-        var sumContact = 0f
-        var contactCount = 0
-        for (dy in -3..3) {
-            for (dx in -3..3) {
-                val distSq = dx * dx + dy * dy
-                if (distSq in 2..9) {
-                    val v = frame.luma[(cy + dy) * frame.width + (cx + dx)]
-                    if (v < minContact) minContact = v
-                    sumContact += v
-                    contactCount++
-                }
+        // Finger forward unit vector (DIP -> Tip)
+        var fx = (xNorm - dipXNorm) * frame.width
+        var fy = (yNorm - dipYNorm) * frame.height
+        val fLen = kotlin.math.hypot(fx, fy)
+        if (fLen > 0.5f) {
+            fx /= fLen
+            fy /= fLen
+        } else {
+            fx = 0f
+            fy = -1f
+        }
+        val pxPerp = -fy
+        val pyPerp = fx
+
+        // 1. Sample immediate rim right in front of fingertip pad (dist 2..4 px along forward & +-45 deg)
+        var nearMin = 1f
+        var nearMax = 0f
+        var nearSum = 0f
+        var nearCount = 0
+        val latOffsets = floatArrayOf(-1.2f, 0f, 1.2f)
+        for (dist in 2..4) {
+            for (lat in latOffsets) {
+                val sx = (cx + fx * dist + pxPerp * lat).toInt().coerceIn(0, frame.width - 1)
+                val sy = (cy + fy * dist + pyPerp * lat).toInt().coerceIn(0, frame.height - 1)
+                val v = frame.luma[sy * frame.width + sx]
+                if (v < nearMin) nearMin = v
+                if (v > nearMax) nearMax = v
+                nearSum += v
+                nearCount++
             }
         }
-        val avgContact = if (contactCount > 0) sumContact / contactCount else 0.5f
+        val nearMean = if (nearCount > 0) nearSum / nearCount else 0.5f
 
+        // 2. Sample displaced shadow zone slightly further out (dist 5..9 px)
+        var farMin = 1f
+        for (dist in 5..9) {
+            for (lat in latOffsets) {
+                val sx = (cx + fx * dist + pxPerp * lat).toInt().coerceIn(0, frame.width - 1)
+                val sy = (cy + fy * dist + pyPerp * lat).toInt().coerceIn(0, frame.height - 1)
+                val v = frame.luma[sy * frame.width + sx]
+                if (v < farMin) farMin = v
+            }
+        }
+
+        // 3. Local white-paper reference ring around the finger
         val refSamples = FloatArray(32)
         var refCount = 0
         for (dy in -10..10 step 2) {
             for (dx in -10..10 step 2) {
                 val distSq = dx * dx + dy * dy
                 if (distSq in 45..110 && refCount < refSamples.size) {
-                    val px = (cx + dx).coerceIn(0, frame.width - 1)
-                    val py = (cy + dy).coerceIn(0, frame.height - 1)
-                    refSamples[refCount++] = frame.luma[py * frame.width + px]
+                    val rx = (cx + dx).coerceIn(0, frame.width - 1)
+                    val ry = (cy + dy).coerceIn(0, frame.height - 1)
+                    refSamples[refCount++] = frame.luma[ry * frame.width + rx]
                 }
             }
         }
@@ -795,9 +850,14 @@ class MainActivity : ComponentActivity() {
         refSamples.sort(0, refCount)
         val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.24f)
 
-        val peakDarkening = ((paperRef - minContact) / paperRef).coerceIn(0f, 1f)
-        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceIn(0f, 1f)
-        return (peakDarkening * 0.55f + meanDarkening * 0.45f).coerceIn(0f, 1f)
+        val nearDarkening = ((paperRef - nearMean) / paperRef).coerceIn(0f, 1f)
+        val peakDarkening = ((paperRef - nearMin) / paperRef).coerceIn(0f, 1f)
+
+        // Bright paper gap penalty: if a bright strip exists at 2..4 px while a dark shadow sits at 5..9 px -> hovering!
+        val brightGapVisible = nearMax > paperRef * 0.85f && farMin < nearMax - 0.14f
+        val gapPenalty = if (brightGapVisible) 0.32f else 0f
+
+        return (peakDarkening * 0.50f + nearDarkening * 0.50f - gapPenalty).coerceIn(0f, 1f)
     }
 
     private fun requestPermissionsAndBind() {
