@@ -11,8 +11,12 @@ android {
         applicationId = "com.example.paperpiano"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0.0"
+        val appVersionCode = (project.findProperty("appVersionCode") as String?)?.toIntOrNull() ?: 1
+        val appVersionName = (project.findProperty("appVersionName") as String?) ?: "1.0.0"
+        val githubRepo = (project.findProperty("githubRepo") as String?) ?: ""
+        versionCode = appVersionCode
+        versionName = appVersionName
+        buildConfigField("String", "GITHUB_REPO", "\"$githubRepo\"")
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -50,6 +54,7 @@ android {
     buildFeatures {
         compose = true
         prefab = true
+        buildConfig = true
     }
 
     externalNativeBuild {

@@ -11,7 +11,7 @@ on:
         default: 'true'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-apk:
@@ -55,9 +55,12 @@ jobs:
             && mv app/src/main/cpp/tsf.h.tmp app/src/main/cpp/tsf.h \
             || rm -f app/src/main/cpp/tsf.h.tmp
 
-      - name: Debug-APK bauen (ohne Keystore sofort installierbar)
+      - name: Debug-APK bauen (mit Auto-Update-Versionierung)
         run: |
-          gradle assembleDebug --no-daemon
+          gradle assembleDebug --no-daemon \
+            -PappVersionCode=${{ github.run_number }} \
+            -PappVersionName=1.0.${{ github.run_number }} \
+            -PgithubRepo=${{ github.repository }}
 
       - name: APK direkt (ungezippt) als Artifact hochladen
         uses: actions/upload-artifact@v7
@@ -65,3 +68,15 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           archive: false
           if-no-files-found: error
+
+      - name: GitHub Release für automatische In-App-Updates veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          cp app/build/outputs/apk/debug/app-debug.apk PaperPianoCV-latest.apk
+          printf '{"versionCode":%s,"versionName":"1.0.%s","tag":"%s"}\n' "${{ github.run_number }}" "${{ github.run_number }}" "$TAG" > version.json
+          gh release create "$TAG" PaperPianoCV-latest.apk version.json \
+            --title "PaperPiano CV $TAG" \
+            --notes "Automatischer APK-Build #$TAG (In-App-Update bereit)." \
+            --latest || gh release upload "$TAG" PaperPianoCV-latest.apk version.json --clobber

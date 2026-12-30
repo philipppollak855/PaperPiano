@@ -16,6 +16,8 @@ import keyboardMapperKt from '../../app/src/main/java/com/example/paperpiano/log
 import nativeAudioEngineKt from '../../app/src/main/java/com/example/paperpiano/audio/NativeAudioEngine.kt?raw';
 import soundFontCatalogKt from '../../app/src/main/java/com/example/paperpiano/audio/SoundFontCatalog.kt?raw';
 import partnerStreamClientKt from '../../app/src/main/java/com/example/paperpiano/network/PartnerStreamClient.kt?raw';
+import appUpdaterKt from '../../app/src/main/java/com/example/paperpiano/update/AppUpdater.kt?raw';
+import filePathsXml from '../../app/src/main/res/xml/file_paths.xml?raw';
 import paperPianoHudKt from '../../app/src/main/java/com/example/paperpiano/ui/PaperPianoHud.kt?raw';
 import buildApkWorkflow from '../../.github/workflows/build-apk.yml?raw';
 
@@ -123,8 +125,22 @@ export const ANDROID_PROJECT_FILES: readonly AndroidProjectFile[] = [
     path: 'app/src/main/java/com/example/paperpiano/network/PartnerStreamClient.kt',
     module: 'Modul E · Compose HUD',
     language: 'kotlin',
-    summary: 'Optionaler Partner-PC WebSocket-Streamer (RFC 6455) für Falling-Notes-Visualisierung & PC-Tonausgabe im WLAN.',
+    summary: 'Partner-PC Kopplung per 5-stelligem Code (WSS MQTT 3.1.1) inkl. allNotesOff.',
     content: partnerStreamClientKt,
+  },
+  {
+    path: 'app/src/main/java/com/example/paperpiano/update/AppUpdater.kt',
+    module: 'Build & CI',
+    language: 'kotlin',
+    summary: 'Automatischer In-App-APK-Updater über GitHub Releases mit Fortschrittsanzeige & FileProvider-Installer.',
+    content: appUpdaterKt,
+  },
+  {
+    path: 'app/src/main/res/xml/file_paths.xml',
+    module: 'Build & CI',
+    language: 'xml',
+    summary: 'FileProvider-Pfadkonfiguration für In-App-APK-Installationen.',
+    content: filePathsXml,
   },
   {
     path: 'app/src/main/java/com/example/paperpiano/camera/CameraPipeline.kt',

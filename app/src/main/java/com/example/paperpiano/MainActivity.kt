@@ -30,10 +30,13 @@ import com.example.paperpiano.logic.NoteEvent
 import com.example.paperpiano.network.PartnerLinkState
 import com.example.paperpiano.network.PartnerStreamClient
 import com.example.paperpiano.ui.PaperPianoHud
+import com.example.paperpiano.update.AppUpdater
+import com.example.paperpiano.update.UpdateUiState
 import com.example.paperpiano.vision.ArucoHomography
 import com.example.paperpiano.vision.FingertipPoint
 import com.example.paperpiano.vision.HandTracker
 import com.example.paperpiano.vision.Point2f
+import kotlinx.coroutines.launch
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Mat
@@ -47,6 +50,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var arucoHomography: ArucoHomography
     private lateinit var handTracker: HandTracker
     private lateinit var cameraPipeline: CameraPipeline
+    private lateinit var appUpdater: AppUpdater
 
     private var presetsState by mutableStateOf(NativeAudioEngine.GM_QUICK_PRESETS)
     private var selectedPresetIdx by mutableIntStateOf(0)
@@ -60,6 +64,13 @@ class MainActivity : ComponentActivity() {
     private var activeMidiNotes by mutableStateOf<Set<Int>>(emptySet())
     private var latestFingertips by mutableStateOf<List<FingertipPoint>>(emptyList())
     private var quadCorners by mutableStateOf<List<Point2f>>(emptyList())
+    private var autoArucoEnabled by mutableStateOf(true)
+    private var visibleMarkerIds by mutableStateOf<Set<Int>>(emptySet())
+    private var cameraAspectRatio by mutableFloatStateOf(16f / 9f)
+    private var autoMirrorEnabled by mutableStateOf(true)
+    private var mirrorX by mutableStateOf(false)
+    private var mirrorY by mutableStateOf(false)
+    private var updateState by mutableStateOf<UpdateUiState>(UpdateUiState.Idle)
     private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
     private var partnerCode by mutableStateOf("")
 
@@ -68,9 +79,7 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var latestLumaSnapshot: LumaSnapshot? = null
 
-    @Volatile
-    private var autoArucoEnabled = true
-
+    private var arucoFrameSkip = 0
     private var frameCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
     private var previewView: PreviewView? = null
@@ -113,12 +122,17 @@ class MainActivity : ComponentActivity() {
         OpenCVLoader.initLocal()
 
         arucoHomography = ArucoHomography()
+        appUpdater = AppUpdater(this)
         val restoredCorners = loadSavedCorners()
         if (restoredCorners != null) {
             arucoHomography.updateManualCorners(restoredCorners)
-            autoArucoEnabled = false
         }
+        // Always keep continuous ArUco self-calibration active on start (uses saved corners until markers are seen)
+        autoArucoEnabled = true
         quadCorners = arucoHomography.corners
+
+        // Automatically check GitHub Releases for a newer APK on startup
+        checkForAppUpdateSilently()
 
         audioEngine.start()
         audioEngine.loadPersistedOrBundledSoundFont(this)?.let { restoredPresets ->
@@ -189,20 +203,40 @@ class MainActivity : ComponentActivity() {
                 val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
                 val ts = System.currentTimeMillis()
 
+                // Track real camera frame aspect ratio so PreviewView FILL_CENTER aligns pixel-for-pixel
+                if (bitmap.height > 0) {
+                    val ratio = bitmap.width.toFloat() / bitmap.height.toFloat()
+                    if (kotlin.math.abs(ratio - cameraAspectRatio) > 0.01f) {
+                        runOnUiThread { cameraAspectRatio = ratio }
+                    }
+                }
+
                 // Capture compact 160x90 grayscale snapshot for real-time fingertip shadow contact analysis
                 latestLumaSnapshot = captureLumaSnapshot(bitmap)
 
-                if (!arucoHomography.isLocked && autoArucoEnabled) {
-                    val rgba = Mat()
-                    val gray = Mat()
-                    Utils.bitmapToMat(bitmap, rgba)
-                    Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                    if (arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)) {
-                        val updated = arucoHomography.corners
-                        runOnUiThread { quadCorners = updated }
+                // Continuous self-calibration from the 4 printed ArUco markers (runs at ~30 Hz for smooth 60 FPS)
+                if (autoArucoEnabled && !arucoHomography.isLocked) {
+                    arucoFrameSkip = (arucoFrameSkip + 1) % 2
+                    if (arucoFrameSkip == 0) {
+                        val rgba = Mat()
+                        val gray = Mat()
+                        Utils.bitmapToMat(bitmap, rgba)
+                        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                        val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
+                        rgba.release()
+                        gray.release()
+                        val updatedCorners = if (res.updated) arucoHomography.corners else null
+                        runOnUiThread {
+                            visibleMarkerIds = res.visibleMarkerIds
+                            if (updatedCorners != null) {
+                                quadCorners = updatedCorners
+                                if (autoMirrorEnabled) {
+                                    mirrorX = res.recommendedFlipX
+                                    mirrorY = res.recommendedFlipY
+                                }
+                            }
+                        }
                     }
-                    rgba.release()
-                    gray.release()
                 }
                 handTracker.detectAsync(bitmap, ts)
                 imageProxy.close()
@@ -243,10 +277,26 @@ class MainActivity : ComponentActivity() {
                     cameraPipeline.setFocusAndExposureLock(isLocked)
                     if (isLocked) saveCorners(quadCorners)
                 },
+                autoArucoEnabled = autoArucoEnabled,
+                visibleMarkerIds = visibleMarkerIds,
+                onToggleAutoAruco = {
+                    val next = !autoArucoEnabled
+                    autoArucoEnabled = next
+                    if (next) {
+                        isLocked = false
+                        arucoHomography.isLocked = false
+                        arucoHomography.resetMemory()
+                        cameraPipeline.setFocusAndExposureLock(false)
+                    } else {
+                        visibleMarkerIds = emptySet()
+                    }
+                },
                 onResetCalibration = {
                     isLocked = false
                     arucoHomography.isLocked = false
+                    arucoHomography.resetMemory()
                     autoArucoEnabled = true
+                    visibleMarkerIds = emptySet()
                     arucoHomography.updateManualCorners(defaultQuadCorners)
                     quadCorners = arucoHomography.corners
                     cameraPipeline.setFocusAndExposureLock(false)
@@ -256,6 +306,7 @@ class MainActivity : ComponentActivity() {
                 selectedLensId = selectedLensId,
                 onSelectLens = { lensId ->
                     selectedLensId = lensId
+                    arucoHomography.resetMemory()
                     bindCamera()
                 },
                 micTriggerEnabled = micTriggerEnabled,
@@ -281,8 +332,40 @@ class MainActivity : ComponentActivity() {
                 keys = keyboardMapper.keys,
                 activeMidiNotes = activeMidiNotes,
                 quadCorners = quadCorners,
+                cameraAspectRatio = cameraAspectRatio,
+                mirrorX = mirrorX,
+                mirrorY = mirrorY,
+                autoMirrorEnabled = autoMirrorEnabled,
+                onCycleMirror = {
+                    // Cycle: Auto-Flip -> Horizontal Mirror -> 180° Flip -> Normal -> Auto-Flip
+                    when {
+                        autoMirrorEnabled -> {
+                            autoMirrorEnabled = false
+                            mirrorX = !mirrorX
+                        }
+                        mirrorX && !mirrorY -> {
+                            mirrorY = true
+                        }
+                        mirrorX && mirrorY -> {
+                            mirrorX = false
+                            mirrorY = false
+                        }
+                        else -> {
+                            autoMirrorEnabled = true
+                        }
+                    }
+                },
+                updateState = updateState,
+                onTriggerUpdate = {
+                    when (val st = updateState) {
+                        is UpdateUiState.Available -> startApkDownload(st.update)
+                        is UpdateUiState.Idle, is UpdateUiState.Error -> checkForAppUpdateSilently(showChecking = true)
+                        else -> Unit
+                    }
+                },
                 onUpdateCorners = { newCorners ->
                     autoArucoEnabled = false
+                    visibleMarkerIds = emptySet()
                     arucoHomography.updateManualCorners(newCorners)
                     quadCorners = arucoHomography.corners
                 },
@@ -318,7 +401,39 @@ class MainActivity : ComponentActivity() {
                             requestPermissionsAndBind()
                         }
                     },
+                    update = { view ->
+                        view.scaleX = if (mirrorX) -1f else 1f
+                        view.scaleY = if (mirrorY) -1f else 1f
+                    },
                 )
+            }
+        }
+    }
+
+    private fun checkForAppUpdateSilently(showChecking: Boolean = false) {
+        if (showChecking) updateState = UpdateUiState.Checking
+        lifecycleScope.launch {
+            val found = appUpdater.checkForUpdate()
+            updateState = if (found != null) {
+                UpdateUiState.Available(found)
+            } else {
+                UpdateUiState.Idle
+            }
+        }
+    }
+
+    private fun startApkDownload(update: com.example.paperpiano.update.AvailableUpdate) {
+        updateState = UpdateUiState.Downloading(update.versionName, 0)
+        lifecycleScope.launch {
+            val res = appUpdater.downloadAndInstall(update) { pct ->
+                runOnUiThread {
+                    updateState = UpdateUiState.Downloading(update.versionName, pct)
+                }
+            }
+            updateState = if (res.isSuccess) {
+                UpdateUiState.Available(update)
+            } else {
+                UpdateUiState.Error("Update fehlgeschlagen")
             }
         }
     }
