@@ -1,16 +1,26 @@
 package com.example.paperpiano.audio
 
 import android.annotation.SuppressLint
+import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.abs
 
 data class SoundFontPreset(
@@ -19,10 +29,22 @@ data class SoundFontPreset(
     val gmProgram: Int? = null,
 )
 
+data class InstalledSoundFont(
+    val id: String,
+    val fileName: String,
+    val sourceLabel: String,
+    val sizeBytes: Long,
+    val assetPath: String? = null,
+    val localFile: File? = null,
+    val mediaStoreUri: Uri? = null,
+)
+
 /**
  * Modul D: Kotlin-Wrapper für NativeAudioEngine (Oboe + TinySoundFont)
- * - Schnellauswahl der 5 GM-Standard-Instrumente (0, 4, 6, 19, 48)
- * - Import beliebiger .sf2-Dateien via Storage Access Framework (ACTION_OPEN_DOCUMENT)
+ * - Schnellauswahl & vollständige Preset-Liste aus dem geladenen SoundFont (.sf2)
+ * - Persistenter .sf2-Speicher in filesDir/soundfonts/ PLUS automatisches Backup in
+ *   Downloads/PaperPianoCV/ (MediaStore API 29+, ohne Speicher-Berechtigung!) ->
+ *   überlebt sowohl In-Place-Updates als auch eine komplette Neuinstallation!
  * - Separates AudioRecord-Monitoring für akustischen Tisch-Tap-Trigger
  */
 class NativeAudioEngine {
@@ -30,6 +52,10 @@ class NativeAudioEngine {
         init {
             System.loadLibrary("paperpiano_audio")
         }
+
+        private const val PREFS_NAME = "paperpiano_prefs"
+        private const val KEY_ACTIVE_SF2 = "active_sf2_file"
+        private const val BACKUP_SUBDIR = "PaperPianoCV"
 
         val GM_QUICK_PRESETS = listOf(
             SoundFontPreset(0, "Konzertflügel (GM 1)", gmProgram = 0),
@@ -39,6 +65,9 @@ class NativeAudioEngine {
             SoundFontPreset(48, "Streicher-Ensemble (GM 49)", gmProgram = 48),
         )
     }
+
+    var activeSoundFontName: String = "Standard-Synth"
+        private set
 
     private external fun nativeStart(): Boolean
     private external fun nativeStop()
@@ -62,26 +91,35 @@ class NativeAudioEngine {
     fun setReverb(wet: Float) = nativeSetReverb(wet)
     fun getLatencyMs(): Float = nativeGetLatencyMs()
 
-    fun loadSoundFontFromUri(context: Context, uri: Uri, displayName: String = "custom.sf2"): List<SoundFontPreset>? {
+    fun loadSoundFontFromUri(context: Context, uri: Uri, displayName: String? = null): List<SoundFontPreset>? {
+        val resolvedName = displayName ?: queryDisplayName(context, uri) ?: "custom.sf2"
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        return loadAndPersistSoundFontBytes(context, bytes, displayName)
+        return loadAndPersistSoundFontBytes(context, bytes, resolvedName, mirrorToDownloads = true)
     }
 
     fun loadAndPersistSoundFontBytes(
         context: Context,
         bytes: ByteArray,
         displayName: String,
+        mirrorToDownloads: Boolean = true,
     ): List<SoundFontPreset>? {
         if (!nativeLoadSoundFont(bytes)) return null
 
-        val dir = java.io.File(context.filesDir, "soundfonts").apply { mkdirs() }
-        val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val target = java.io.File(dir, if (safeName.endsWith(".sf2", true)) safeName else "$safeName.sf2")
+        val dir = File(context.filesDir, "soundfonts").apply { mkdirs() }
+        val safeName = sanitizeSf2FileName(displayName)
+        val target = File(dir, safeName)
         target.writeBytes(bytes)
-        context.getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
+
+        // Mirror into shared Downloads/PaperPianoCV/ so user's SF2s survive even a full uninstall + reinstall!
+        if (mirrorToDownloads) {
+            runCatching { mirrorSf2ToSharedDownloads(context, safeName, bytes) }
+        }
+
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString("active_sf2_file", target.name)
+            .putString(KEY_ACTIVE_SF2, target.name)
             .apply()
+        activeSoundFontName = target.name
 
         return nativeGetPresets().mapIndexed { idx, name -> SoundFontPreset(idx, name) }
     }
@@ -91,12 +129,12 @@ class NativeAudioEngine {
         url: String,
         fileName: String,
         onProgress: (Int) -> Unit,
-    ): List<SoundFontPreset>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+    ): List<SoundFontPreset>? = withContext(Dispatchers.IO) {
         runCatching {
-            val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 12_000
-                readTimeout = 30_000
+                connectTimeout = 15_000
+                readTimeout = 45_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "PaperPianoCV-Android")
             }
@@ -105,9 +143,9 @@ class NativeAudioEngine {
                 return@withContext null
             }
             val total = conn.contentLengthLong
-            val out = java.io.ByteArrayOutputStream()
+            val out = ByteArrayOutputStream()
             conn.inputStream.use { input ->
-                val buf = ByteArray(16 * 1024)
+                val buf = ByteArray(32 * 1024)
                 var downloaded = 0L
                 var lastPct = -1
                 while (true) {
@@ -125,40 +163,204 @@ class NativeAudioEngine {
                 }
             }
             conn.disconnect()
-            loadAndPersistSoundFontBytes(context, out.toByteArray(), fileName)
+            loadAndPersistSoundFontBytes(context, out.toByteArray(), fileName, mirrorToDownloads = true)
         }.getOrNull()
     }
 
     /**
-     * Automatically restores the last imported .sf2 from filesDir/soundfonts/
-     * or loads the first bundled .sf2 from assets/soundfonts/ on app startup.
+     * Lists ALL ready-to-use SF2 banks from:
+     * 1) Internal app storage (filesDir/soundfonts/)
+     * 2) Shared Downloads/PaperPianoCV/ backup (survives full reinstall!)
+     * 3) Bundled APK assets (GeneralUser GS, TimGM6mb)
      */
-    fun loadPersistedOrBundledSoundFont(context: Context): List<SoundFontPreset>? {
-        val prefs = context.getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
-        val dir = java.io.File(context.filesDir, "soundfonts")
-        val savedName = prefs.getString("active_sf2_file", null)
-        val savedFile = if (savedName != null) java.io.File(dir, savedName) else dir.listFiles()?.firstOrNull { it.extension.equals("sf2", true) }
+    fun listAvailableSoundFonts(context: Context): List<InstalledSoundFont> {
+        val result = ArrayList<InstalledSoundFont>()
+        val seenLower = HashSet<String>()
 
-        if (savedFile != null && savedFile.exists()) {
-            val bytes = savedFile.readBytes()
-            if (nativeLoadSoundFont(bytes)) {
-                return nativeGetPresets().mapIndexed { idx, name -> SoundFontPreset(idx, name) }
+        // 1. Internal storage
+        val internalDir = File(context.filesDir, "soundfonts")
+        internalDir.listFiles()
+            ?.filter { it.isFile && it.extension.equals("sf2", ignoreCase = true) }
+            ?.sortedBy { it.name.lowercase() }
+            ?.forEach { file ->
+                if (seenLower.add(file.name.lowercase())) {
+                    result.add(
+                        InstalledSoundFont(
+                            id = "internal:${file.name}",
+                            fileName = file.name,
+                            sourceLabel = "Gespeichert",
+                            sizeBytes = file.length(),
+                            localFile = file,
+                        )
+                    )
+                }
+            }
+
+        // 2. Shared Downloads/PaperPianoCV/ backup (survives uninstall & reinstall!)
+        findSharedDownloadsSf2s(context).forEach { shared ->
+            if (seenLower.add(shared.fileName.lowercase())) {
+                result.add(shared)
             }
         }
 
-        // Fallback: check bundled .sf2 files placed inside app/src/main/assets/soundfonts/
+        // 3. Bundled APK assets
         val assetList = runCatching { context.assets.list("soundfonts") }.getOrNull().orEmpty()
             .filter { it.endsWith(".sf2", ignoreCase = true) }
-        val preferredAsset = assetList.firstOrNull { it.contains("GeneralUser", ignoreCase = true) }
-            ?: assetList.firstOrNull { it.contains("TimGM6mb", ignoreCase = true) }
-            ?: assetList.firstOrNull()
-        if (preferredAsset != null) {
-            val bytes = context.assets.open("soundfonts/$preferredAsset").use { it.readBytes() }
-            if (nativeLoadSoundFont(bytes)) {
-                return nativeGetPresets().mapIndexed { idx, name -> SoundFontPreset(idx, name) }
+            .sorted()
+        for (asset in assetList) {
+            if (seenLower.add(asset.lowercase())) {
+                val size = runCatching { context.assets.openFd("soundfonts/$asset").use { it.length } }
+                    .getOrDefault(0L)
+                result.add(
+                    InstalledSoundFont(
+                        id = "asset:$asset",
+                        fileName = asset,
+                        sourceLabel = "In App enthalten",
+                        sizeBytes = size,
+                        assetPath = "soundfonts/$asset",
+                    )
+                )
             }
         }
+
+        return result
+    }
+
+    fun loadInstalledSoundFont(context: Context, bank: InstalledSoundFont): List<SoundFontPreset>? {
+        val bytes = when {
+            bank.localFile != null && bank.localFile.exists() -> bank.localFile.readBytes()
+            bank.mediaStoreUri != null -> context.contentResolver.openInputStream(bank.mediaStoreUri)?.use { it.readBytes() }
+            bank.assetPath != null -> context.assets.open(bank.assetPath).use { it.readBytes() }
+            else -> null
+        } ?: return null
+
+        if (!nativeLoadSoundFont(bytes)) return null
+
+        // If loaded from shared Downloads backup after reinstall, cache locally in filesDir too
+        if (bank.mediaStoreUri != null) {
+            val dir = File(context.filesDir, "soundfonts").apply { mkdirs() }
+            File(dir, sanitizeSf2FileName(bank.fileName)).writeBytes(bytes)
+        }
+
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACTIVE_SF2, bank.fileName)
+            .apply()
+        activeSoundFontName = bank.fileName
+
+        return nativeGetPresets().mapIndexed { idx, name -> SoundFontPreset(idx, name) }
+    }
+
+    /**
+     * Startup restore order:
+     * 1) Last active .sf2 in internal filesDir/soundfonts/
+     * 2) Any user .sf2 backed up in shared Downloads/PaperPianoCV/ (auto-recovers after reinstall!)
+     * 3) Bundled GeneralUser GS / TimGM6mb in assets/soundfonts/
+     */
+    fun loadPersistedOrBundledSoundFont(context: Context): List<SoundFontPreset>? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedName = prefs.getString(KEY_ACTIVE_SF2, null)
+        val allBanks = listAvailableSoundFonts(context)
+
+        // 1. Exact previously active bank
+        if (savedName != null) {
+            allBanks.firstOrNull { it.fileName.equals(savedName, ignoreCase = true) }?.let { match ->
+                loadInstalledSoundFont(context, match)?.let { return it }
+            }
+        }
+
+        // 2. Any user-saved or Downloads-backed-up SF2 (recovered seamlessly after reinstall!)
+        allBanks.firstOrNull { it.assetPath == null }?.let { userBank ->
+            loadInstalledSoundFont(context, userBank)?.let { return it }
+        }
+
+        // 3. Preferred bundled asset
+        val bundled = allBanks.filter { it.assetPath != null }
+        val preferred = bundled.firstOrNull { it.fileName.contains("GeneralUser", ignoreCase = true) }
+            ?: bundled.firstOrNull { it.fileName.contains("TimGM6mb", ignoreCase = true) }
+            ?: bundled.firstOrNull()
+        if (preferred != null) {
+            loadInstalledSoundFont(context, preferred)?.let { return it }
+        }
         return null
+    }
+
+    private fun sanitizeSf2FileName(name: String): String {
+        val clean = name.substringAfterLast('/').replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "custom.sf2" }
+        return if (clean.endsWith(".sf2", ignoreCase = true)) clean else "$clean.sf2"
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
+    }
+
+    private fun mirrorSf2ToSharedDownloads(context: Context, fileName: String, bytes: ByteArray) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val resolver = context.contentResolver
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_SUBDIR/"
+
+        // Remove older copy with identical display name so we don't create duplicates like foo (1).sf2
+        resolver.delete(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND ${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+            arrayOf(fileName, relPath),
+        )
+
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+        resolver.openOutputStream(uri)?.use { it.write(bytes) }
+        values.clear()
+        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+        resolver.update(uri, values, null, null)
+    }
+
+    private fun findSharedDownloadsSf2s(context: Context): List<InstalledSoundFont> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return emptyList()
+        val found = ArrayList<InstalledSoundFont>()
+        val relPath = "${Environment.DIRECTORY_DOWNLOADS}/$BACKUP_SUBDIR/"
+        val projection = arrayOf(
+            MediaStore.Downloads._ID,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+        )
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+                arrayOf(relPath),
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(MediaStore.Downloads._ID)
+                val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE)
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(nameCol) ?: continue
+                    if (!name.endsWith(".sf2", ignoreCase = true)) continue
+                    val id = cursor.getLong(idCol)
+                    val size = cursor.getLong(sizeCol)
+                    val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                    found.add(
+                        InstalledSoundFont(
+                            id = "shared:$id",
+                            fileName = name,
+                            sourceLabel = "Downloads-Backup",
+                            sizeBytes = size,
+                            mediaStoreUri = uri,
+                        )
+                    )
+                }
+            }
+        }
+        return found
     }
 }
 
@@ -179,12 +381,10 @@ class AcousticTapMonitor {
     private var record: AudioRecord? = null
     private var job: Job? = null
 
-    /** Returns the strongest percussive desk-tap transient heard in the last [windowMs] ms. */
     fun recentTapStrength(nowMs: Long, windowMs: Long = 80L): Float {
         return if (nowMs - heldTapTimestampMs <= windowMs) heldTapStrength else 0f
     }
 
-    /** Consumes the current acoustic tap once a note has been triggered to prevent multi-frame retriggers. */
     fun consumeTap() {
         heldTapStrength = 0f
         heldTapTimestampMs = 0L
@@ -201,7 +401,6 @@ class AcousticTapMonitor {
             AudioFormat.ENCODING_PCM_16BIT,
         ).coerceAtLeast(2048)
 
-        // Try VOICE_RECOGNITION (low AGC) first, then standard MIC, then UNPROCESSED
         val sources = intArrayOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
@@ -236,7 +435,7 @@ class AcousticTapMonitor {
         }
 
         job = scope.launch(Dispatchers.IO) {
-            val buffer = ShortArray(256) // ~5.8ms crisp transient window
+            val buffer = ShortArray(256)
             var noiseFloor = 0.015f
             var prevSample = 0f
             while (isActive) {
@@ -248,7 +447,6 @@ class AcousticTapMonitor {
                         val s = buffer[i] / 32768f
                         val absS = abs(s)
                         if (absS > peak) peak = absS
-                        // 1st-order high-pass difference accentuates crisp percussive finger taps over warm piano tones
                         val diff = abs(s - prevSample)
                         if (diff > highFreqEnergy) highFreqEnergy = diff
                         prevSample = s
@@ -257,7 +455,6 @@ class AcousticTapMonitor {
                     val transientScore = (peak * 0.55f + highFreqEnergy * 0.45f).coerceIn(0f, 1f)
                     latestPeak = transientScore
 
-                    // Detect sharp onset above adaptive room/speaker noise floor
                     val nowMs = System.currentTimeMillis()
                     val isSharpTap = transientScore > (noiseFloor * 2.4f + 0.025f)
                     if (isSharpTap && nowMs >= suppressUntilMs) {
@@ -268,7 +465,6 @@ class AcousticTapMonitor {
                         }
                     }
 
-                    // Slowly adapt noise floor (fast decay, slow rise so sudden taps stand out)
                     val alpha = if (transientScore < noiseFloor) 0.12f else 0.018f
                     noiseFloor = (noiseFloor * (1f - alpha) + transientScore * alpha).coerceIn(0.008f, 0.35f)
                 }

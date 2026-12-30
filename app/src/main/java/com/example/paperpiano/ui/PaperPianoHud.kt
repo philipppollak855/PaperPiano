@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -20,10 +21,12 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.paperpiano.audio.InstalledSoundFont
 import com.example.paperpiano.audio.Sf2CatalogItem
 import com.example.paperpiano.audio.Sf2Category
 import com.example.paperpiano.audio.SoundFontCatalog
@@ -31,24 +34,28 @@ import com.example.paperpiano.audio.SoundFontPreset
 import com.example.paperpiano.camera.CameraLensOption
 import com.example.paperpiano.logic.KeySpec
 import com.example.paperpiano.network.PartnerLinkState
+import com.example.paperpiano.update.AvailableUpdate
 import com.example.paperpiano.update.UpdateUiState
 import com.example.paperpiano.vision.FingertipPoint
 import com.example.paperpiano.vision.Point2f
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
- * Modul E: Kompakte Benutzeroberfläche (Compose Material 3, Querformat-Vollbild)
- * - Kontinuierliche Auto-ArUco-Selbstkalibrierung mit Live-Anzeige ("Auto 4/4")
- * - Vollständige Bild+Erkennungs-Invertierung (Auto-Flip / 180° / Spiegel X / Spiegel Y)
- * - Exakte FILL_CENTER-Koordinatenprojektion (1:1 deckungsgleich mit transformiertem Kamerabild)
- * - Integrierter SF2-Instrumentenkatalog mit Kategorien, Direkt-Download & Links
- * - Automatischer In-App-Update-Button
+ * Modul E: Aufgeräumte, daumenfreundliche Querformat-Oberfläche (Compose Material 3)
+ * - Schlanke obere Leiste ohne horizontales Scrollen (Instrument, SF2, Status, Fixieren, Sustain, Update, Menü)
+ * - Übersichtliches 2-Spalten-Einstellungsmenü (Linse, 1-Tipp Ausrichtung/Spiegeln, Sensitivität, Mikro, Partner-PC)
+ * - Dedizierter SF2-Manager (Meine SF2-Bänke inkl. Downloads-Backup + kategorisierter SF2-Katalog mit Links)
+ * - Dediziertes Update-Fenster mit Fortschrittsbalken, Berechtigungs-Assistent & sauberem Fehler-Feedback
  */
 @Composable
 fun PaperPianoHud(
     presets: List<SoundFontPreset>,
     selectedPresetIndex: Int,
     onSelectPreset: (Int) -> Unit,
+    installedSoundFonts: List<InstalledSoundFont>,
+    activeSoundFontName: String,
+    onSelectInstalledSf2: (InstalledSoundFont) -> Unit,
     onImportSf2: () -> Unit,
     downloadingSf2Id: String?,
     downloadingSf2Progress: Int,
@@ -79,9 +86,14 @@ fun PaperPianoHud(
     mirrorX: Boolean,
     mirrorY: Boolean,
     autoMirrorEnabled: Boolean,
-    onCycleMirror: () -> Unit,
+    onSelectMirrorMode: (auto: Boolean, flipX: Boolean, flipY: Boolean) -> Unit,
+    currentVersionName: String,
+    currentVersionCode: Int,
     updateState: UpdateUiState,
-    onTriggerUpdate: () -> Unit,
+    onCheckForUpdate: () -> Unit,
+    onStartUpdateDownload: (AvailableUpdate) -> Unit,
+    onOpenInstallPermission: () -> Unit,
+    onInstallDownloadedApk: () -> Unit,
     onUpdateCorners: (List<Point2f>) -> Unit,
     onFinishCornerDrag: () -> Unit,
     fingertips: List<FingertipPoint>,
@@ -91,37 +103,33 @@ fun PaperPianoHud(
     cameraPreview: @Composable BoxScope.() -> Unit,
 ) {
     var presetMenuOpen by remember { mutableStateOf(false) }
-    var lensMenuOpen by remember { mutableStateOf(false) }
-    var sf2CatalogOpen by remember { mutableStateOf(false) }
-    var selectedSf2Category by remember { mutableStateOf(Sf2Category.ALL) }
+    var settingsOpen by remember { mutableStateOf(false) }
+    var sf2DialogOpen by remember { mutableStateOf(false) }
+    var updateDialogOpen by remember { mutableStateOf(false) }
     var activeDragIndex by remember { mutableIntStateOf(-1) }
     var draggingWholeBoard by remember { mutableStateOf(false) }
 
-    // Keep latest state accessible inside pointerInput WITHOUT restarting pointerInput on every drag pixel!
     val latestCorners by rememberUpdatedState(quadCorners)
     val latestCamAspect by rememberUpdatedState(cameraAspectRatio)
     val latestOnUpdateCorners by rememberUpdatedState(onUpdateCorners)
     val latestOnFinishDrag by rememberUpdatedState(onFinishCornerDrag)
 
-    val activeLensLabel = remember(availableLenses, selectedLensId) {
-        availableLenses.firstOrNull { it.id == selectedLensId }?.label
-            ?: availableLenses.firstOrNull()?.label
-            ?: "Kamera"
-    }
+    val hasActionableUpdate = updateState is UpdateUiState.Available ||
+        updateState is UpdateUiState.Downloading ||
+        updateState is UpdateUiState.NeedsInstallPermission ||
+        updateState is UpdateUiState.ReadyToInstall
 
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF090C12))) {
         cameraPreview()
 
         // 61-key perspective overlay + fingertip markers + smooth 4-corner & whole-board drag calibration
-        // Note: Both PreviewView AND the analysis bitmap are already mirrored/rotated identically,
-        // so camNormToViewPx / viewPxToCamNorm map 1:1 without any double inversion.
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(isLocked) {
                     if (isLocked) return@pointerInput
                     val hitRadiusPx = 56.dp.toPx()
-                    val topBarHeightPx = 56.dp.toPx()
+                    val topBarHeightPx = 58.dp.toPx()
                     var draggedIndex = -1
                     var moveAll = false
 
@@ -245,7 +253,6 @@ fun PaperPianoHud(
                     return Offset(top.x + (bot.x - top.x) * v, top.y + (bot.y - top.y) * v)
                 }
 
-                // White keys first, then black keys on top
                 keys.filter { !it.isBlack }.forEach { key ->
                     val path = Path().apply {
                         moveTo(bilinear(key.u0, 0f).x, bilinear(key.u0, 0f).y)
@@ -271,7 +278,6 @@ fun PaperPianoHud(
                     drawPath(path, color = fill)
                 }
 
-                // Outer calibration border (green when Auto-ArUco locked onto markers or manually locked)
                 val borderPath = Path().apply {
                     moveTo(p0.x, p0.y)
                     lineTo(p1.x, p1.y)
@@ -294,12 +300,11 @@ fun PaperPianoHud(
                     ),
                 )
 
-                // 4 corner calibration handles showing live per-marker ArUco lock status
                 val cornerOffsets = listOf(p0, p1, p2, p3)
                 cornerOffsets.forEachIndexed { idx, corner ->
                     val isDraggingThis = activeDragIndex == idx
                     val markerVisible = idx in visibleMarkerIds
-                    val radius = if (isLocked) 9f else if (isDraggingThis) 32f else if (markerVisible) 16f else 22f
+                    val radius = if (isLocked) 8f else if (isDraggingThis) 32f else if (markerVisible) 15f else 22f
                     val ringColor = when {
                         isDraggingThis -> Color(0xFFF59E0B)
                         markerVisible || isLocked -> Color(0xFF10B981)
@@ -307,7 +312,7 @@ fun PaperPianoHud(
                     }
                     if (!isLocked) {
                         drawCircle(color = ringColor.copy(alpha = if (isDraggingThis) 0.30f else 0.16f), radius = radius, center = corner)
-                        val cross = if (isDraggingThis) 42f else 16f
+                        val cross = if (isDraggingThis) 42f else 15f
                         drawLine(ringColor, Offset(corner.x - cross, corner.y), Offset(corner.x + cross, corner.y), strokeWidth = 2.2f)
                         drawLine(ringColor, Offset(corner.x, corner.y - cross), Offset(corner.x, corner.y + cross), strokeWidth = 2.2f)
                     }
@@ -316,7 +321,6 @@ fun PaperPianoHud(
                 }
             }
 
-            // Fingertip markers (Landmarks 4, 8, 12, 16, 20) projected accurately onto FILL_CENTER preview
             fingertips.forEach { tip ->
                 val center = camNormToViewPx(tip.xNorm, tip.yNorm, w, h, cameraAspectRatio)
                 val touchingShadow = tip.shadowContact >= 0.42f
@@ -331,7 +335,134 @@ fun PaperPianoHud(
             }
         }
 
-        // Subtle live status pill at bottom when searching for markers or calibrating manually
+        // Clean, uncluttered top bar — everything fits without awkward horizontal scrolling!
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp)
+                .background(Color(0xEB0A0E17))
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            // Left: Active Instrument & SF2 Library/Catalog
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box {
+                    FilledTonalButton(
+                        onClick = { presetMenuOpen = true },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = presets.getOrNull(selectedPresetIndex)?.name ?: "Konzertflügel",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 150.dp),
+                        )
+                    }
+                    DropdownMenu(expanded = presetMenuOpen, onDismissRequest = { presetMenuOpen = false }) {
+                        presets.forEachIndexed { idx, preset ->
+                            DropdownMenuItem(
+                                text = {
+                                    val prefix = if (idx == selectedPresetIndex) "✓ " else ""
+                                    Text("$prefix${preset.name}", fontSize = 13.sp)
+                                },
+                                onClick = {
+                                    onSelectPreset(idx)
+                                    presetMenuOpen = false
+                                },
+                            )
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = { sf2DialogOpen = true },
+                    contentPadding = PaddingValues(horizontal = 11.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = if (downloadingSf2Id != null) "SF2 $downloadingSf2Progress%" else "SF2",
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            // Center: Live chord or Auto-ArUco status
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .background(Color(0xAA131B2C), RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+            ) {
+                val markerText = when {
+                    isLocked -> "Fixiert"
+                    autoArucoEnabled -> "Marker ${visibleMarkerIds.size}/4"
+                    else -> "Manuell"
+                }
+                val markerColor = when {
+                    isLocked || (autoArucoEnabled && visibleMarkerIds.size >= 3) -> Color(0xFF34D399)
+                    else -> Color(0xFF38BDF8)
+                }
+                Text(text = markerText, color = markerColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = "·", color = Color(0xFF475569), fontSize = 12.sp)
+                Text(
+                    text = if (activeNotesLabel != "—") activeNotesLabel else "$fps FPS",
+                    color = if (activeNotesLabel != "—") Color(0xFFF8FAFC) else Color(0xFF94A3B8),
+                    fontSize = 12.sp,
+                    fontWeight = if (activeNotesLabel != "—") FontWeight.Bold else FontWeight.Normal,
+                    maxLines = 1,
+                )
+            }
+
+            // Right: Lock, Sustain, Update Notification (when available), Settings Menu
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                FilterChip(
+                    selected = isLocked,
+                    onClick = onToggleLock,
+                    label = { Text(if (isLocked) "Fixiert" else "Fixieren", fontSize = 12.sp, maxLines = 1) },
+                )
+
+                FilterChip(
+                    selected = sustainEnabled,
+                    onClick = onToggleSustain,
+                    label = { Text("Sustain", fontSize = 12.sp, maxLines = 1) },
+                )
+
+                if (hasActionableUpdate) {
+                    val label = when (updateState) {
+                        is UpdateUiState.Downloading -> "${updateState.progress}%"
+                        is UpdateUiState.NeedsInstallPermission -> "Erlauben"
+                        is UpdateUiState.ReadyToInstall -> "Installieren"
+                        is UpdateUiState.Available -> "Update ⬇"
+                        else -> "Update"
+                    }
+                    Button(
+                        onClick = { updateDialogOpen = true },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF10B981), contentColor = Color(0xFF042F2E)),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+                }
+
+                FilledTonalButton(
+                    onClick = { settingsOpen = true },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Menü", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                }
+            }
+        }
+
+        // Subtle bottom calibration hint only when unlocked and <3 markers visible
         if (!isLocked && !(autoArucoEnabled && visibleMarkerIds.size >= 3)) {
             Box(
                 modifier = Modifier
@@ -341,242 +472,379 @@ fun PaperPianoHud(
                     .padding(horizontal = 14.dp, vertical = 6.dp),
             ) {
                 val hint = if (autoArucoEnabled) {
-                    "Auto-Kalibrierung aktiv (${visibleMarkerIds.size}/4 Marker sichtbar) · Alle 4 Ecken im Bild halten oder Ecken manuell ziehen"
+                    "Marker-Suche (${visibleMarkerIds.size}/4) · Alle 4 Ecken zeigen oder Ecken manuell ziehen"
                 } else {
-                    "Manueller Modus · Ecken ziehen zum Anpassen · oder „Auto-ArUco“ aktivieren"
+                    "Manueller Modus · Ecken ziehen · oben „Fixieren“ zum Sperren"
                 }
-                Text(
-                    text = hint,
-                    color = Color(0xFFBAE6FD),
-                    fontSize = 12.sp,
-                )
+                Text(text = hint, color = Color(0xFFBAE6FD), fontSize = 12.sp)
             }
         }
 
-        // Compact single-row scrollable top control HUD bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .background(Color(0xE80A0E17))
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            // Instrument preset selector
-            Box {
-                FilledTonalButton(
-                    onClick = { presetMenuOpen = true },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = presets.getOrNull(selectedPresetIndex)?.name ?: "Konzertflügel",
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                    )
-                }
-                DropdownMenu(expanded = presetMenuOpen, onDismissRequest = { presetMenuOpen = false }) {
-                    presets.forEachIndexed { idx, preset ->
-                        DropdownMenuItem(
-                            text = { Text(preset.name, fontSize = 13.sp) },
-                            onClick = {
-                                onSelectPreset(idx)
-                                presetMenuOpen = false
-                            },
-                        )
-                    }
-                }
-            }
-
-            // Categorized SF2 Catalog & Import Dialog trigger
-            OutlinedButton(
-                onClick = { sf2CatalogOpen = true },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            ) {
-                Text(
-                    text = if (downloadingSf2Id != null) "SF2 $downloadingSf2Progress%" else "SF2 Katalog",
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                )
-            }
-
-            // Camera Lens Dropdown (0.5x Ultraweit, 1.0x Haupt, Makro, Tele)
-            Box {
-                FilterChip(
-                    selected = true,
-                    onClick = { lensMenuOpen = true },
-                    label = { Text(activeLensLabel, fontSize = 12.sp, maxLines = 1) },
-                )
-                DropdownMenu(expanded = lensMenuOpen, onDismissRequest = { lensMenuOpen = false }) {
-                    availableLenses.forEach { lens ->
-                        DropdownMenuItem(
-                            text = {
-                                val prefix = if (lens.id == selectedLensId) "✓ " else ""
-                                Text("$prefix${lens.label}", fontSize = 13.sp)
-                            },
-                            onClick = {
-                                lensMenuOpen = false
-                                onSelectLens(lens.id)
-                            },
-                        )
-                    }
-                }
-            }
-
-            // Continuous ArUco Self-Calibration chip with live 0..4 marker count
-            FilterChip(
-                selected = autoArucoEnabled,
-                onClick = onToggleAutoAruco,
-                label = {
-                    val text = if (autoArucoEnabled) {
-                        "Auto ${visibleMarkerIds.size}/4"
-                    } else {
-                        "Auto-ArUco"
-                    }
-                    Text(text, fontSize = 12.sp, maxLines = 1)
+        // 1. Clean 2-Column Landscape Settings & Control Center
+        if (settingsOpen) {
+            SettingsControlDialog(
+                availableLenses = availableLenses,
+                selectedLensId = selectedLensId,
+                onSelectLens = onSelectLens,
+                autoMirrorEnabled = autoMirrorEnabled,
+                mirrorX = mirrorX,
+                mirrorY = mirrorY,
+                onSelectMirrorMode = onSelectMirrorMode,
+                autoArucoEnabled = autoArucoEnabled,
+                visibleMarkerCount = visibleMarkerIds.size,
+                isLocked = isLocked,
+                onToggleAutoAruco = onToggleAutoAruco,
+                onToggleLock = onToggleLock,
+                onResetCalibration = onResetCalibration,
+                sensitivity = sensitivity,
+                onSensitivityChange = onSensitivityChange,
+                micTriggerEnabled = micTriggerEnabled,
+                onToggleMicTrigger = onToggleMicTrigger,
+                sustainEnabled = sustainEnabled,
+                onToggleSustain = onToggleSustain,
+                partnerLinkState = partnerLinkState,
+                partnerCode = partnerCode,
+                onTogglePartnerLink = onTogglePartnerLink,
+                activeSoundFontName = activeSoundFontName,
+                latencyMs = latencyMs,
+                currentVersionName = currentVersionName,
+                currentVersionCode = currentVersionCode,
+                updateState = updateState,
+                onOpenSf2Manager = {
+                    settingsOpen = false
+                    sf2DialogOpen = true
                 },
-            )
-
-            // Full-Pipeline Camera + Recognition Mirror / 180° Flip chip
-            FilterChip(
-                selected = autoMirrorEnabled || mirrorX || mirrorY,
-                onClick = onCycleMirror,
-                label = {
-                    val label = when {
-                        autoMirrorEnabled && mirrorX && mirrorY -> "Auto 180° ✓"
-                        autoMirrorEnabled && mirrorX -> "Auto Spiegel ✓"
-                        autoMirrorEnabled && mirrorY -> "Auto Flip Y ✓"
-                        autoMirrorEnabled -> "Auto-Flip"
-                        mirrorX && mirrorY -> "180°"
-                        mirrorX -> "Spiegel X"
-                        mirrorY -> "Spiegel Y"
-                        else -> "Normal"
+                onOpenUpdateDialog = {
+                    settingsOpen = false
+                    updateDialogOpen = true
+                    if (updateState is UpdateUiState.Idle || updateState is UpdateUiState.UpToDate || updateState is UpdateUiState.Error) {
+                        onCheckForUpdate()
                     }
-                    Text(label, fontSize = 12.sp, maxLines = 1)
                 },
-            )
-
-            FilterChip(selected = isLocked, onClick = onToggleLock, label = {
-                Text(if (isLocked) "Fixiert ✓" else "Fixieren", fontSize = 12.sp)
-            })
-
-            if (!isLocked) {
-                OutlinedButton(
-                    onClick = onResetCalibration,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text("Reset", fontSize = 12.sp)
-                }
-            }
-
-            FilterChip(selected = micTriggerEnabled, onClick = onToggleMicTrigger, label = {
-                Text("Mikro", fontSize = 12.sp)
-            })
-
-            FilterChip(selected = sustainEnabled, onClick = onToggleSustain, label = {
-                Text("Sustain", fontSize = 12.sp)
-            })
-
-            FilterChip(
-                selected = partnerLinkState != PartnerLinkState.IDLE,
-                onClick = onTogglePartnerLink,
-                label = {
-                    val text = when (partnerLinkState) {
-                        PartnerLinkState.IDLE -> "Partner-PC"
-                        PartnerLinkState.CONNECTING -> "Code …"
-                        PartnerLinkState.WAITING_PC -> "Code $partnerCode"
-                        PartnerLinkState.PAIRED -> "PC ✓ $partnerCode"
-                        PartnerLinkState.ERROR -> "PC Fehler"
-                    }
-                    Text(text, fontSize = 12.sp, maxLines = 1)
-                },
-            )
-
-            Slider(
-                value = sensitivity,
-                onValueChange = onSensitivityChange,
-                valueRange = 0.1f..1.0f,
-                modifier = Modifier.width(84.dp),
-            )
-
-            // Automatic In-App Update button (highlights automatically when a newer GitHub Release APK exists)
-            when (updateState) {
-                is UpdateUiState.Available -> {
-                    Button(
-                        onClick = onTriggerUpdate,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Update v${updateState.update.versionName} ⬇", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-                is UpdateUiState.Downloading -> {
-                    FilledTonalButton(
-                        onClick = {},
-                        enabled = false,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Lade ${updateState.progress}%", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-                is UpdateUiState.Checking -> {
-                    OutlinedButton(
-                        onClick = {},
-                        enabled = false,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Prüfe…", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-                is UpdateUiState.Error -> {
-                    OutlinedButton(
-                        onClick = onTriggerUpdate,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Update ?", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-                is UpdateUiState.Idle -> {
-                    OutlinedButton(
-                        onClick = onTriggerUpdate,
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    ) {
-                        Text("Update", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-            }
-
-            Text(
-                text = "$fps FPS · ${"%.1f".format(latencyMs)} ms · $activeNotesLabel",
-                color = Color(0xFF94A3B8),
-                fontSize = 12.sp,
-                maxLines = 1,
+                onDismiss = { settingsOpen = false },
             )
         }
 
-        // Categorized SF2 Instrument Catalog Dialog
-        if (sf2CatalogOpen) {
-            Sf2CatalogDialog(
-                selectedCategory = selectedSf2Category,
-                onSelectCategory = { selectedSf2Category = it },
+        // 2. Categorized SF2 Manager (My Saved/Backed-Up Banks + Categorized Instrument Catalog)
+        if (sf2DialogOpen) {
+            Sf2ManagerDialog(
+                installedSoundFonts = installedSoundFonts,
+                activeSoundFontName = activeSoundFontName,
+                onSelectInstalled = { bank ->
+                    onSelectInstalledSf2(bank)
+                    sf2DialogOpen = false
+                },
                 downloadingSf2Id = downloadingSf2Id,
                 downloadingSf2Progress = downloadingSf2Progress,
                 onDownloadItem = onDownloadSf2Item,
                 onOpenUrl = onOpenUrl,
                 onImportLocalSf2 = {
-                    sf2CatalogOpen = false
+                    sf2DialogOpen = false
                     onImportSf2()
                 },
-                onDismiss = { sf2CatalogOpen = false },
+                onDismiss = { sf2DialogOpen = false },
+            )
+        }
+
+        // 3. Dedicated In-App Update Dialog
+        if (updateDialogOpen) {
+            AppUpdateDialog(
+                currentVersionName = currentVersionName,
+                currentVersionCode = currentVersionCode,
+                updateState = updateState,
+                onCheckAgain = onCheckForUpdate,
+                onStartDownload = onStartUpdateDownload,
+                onOpenPermission = onOpenInstallPermission,
+                onLaunchInstall = onInstallDownloadedApk,
+                onDismiss = { updateDialogOpen = false },
             )
         }
     }
 }
 
 @Composable
-private fun Sf2CatalogDialog(
-    selectedCategory: Sf2Category,
-    onSelectCategory: (Sf2Category) -> Unit,
+private fun SettingsControlDialog(
+    availableLenses: List<CameraLensOption>,
+    selectedLensId: String?,
+    onSelectLens: (String) -> Unit,
+    autoMirrorEnabled: Boolean,
+    mirrorX: Boolean,
+    mirrorY: Boolean,
+    onSelectMirrorMode: (auto: Boolean, flipX: Boolean, flipY: Boolean) -> Unit,
+    autoArucoEnabled: Boolean,
+    visibleMarkerCount: Int,
+    isLocked: Boolean,
+    onToggleAutoAruco: () -> Unit,
+    onToggleLock: () -> Unit,
+    onResetCalibration: () -> Unit,
+    sensitivity: Float,
+    onSensitivityChange: (Float) -> Unit,
+    micTriggerEnabled: Boolean,
+    onToggleMicTrigger: () -> Unit,
+    sustainEnabled: Boolean,
+    onToggleSustain: () -> Unit,
+    partnerLinkState: PartnerLinkState,
+    partnerCode: String,
+    onTogglePartnerLink: () -> Unit,
+    activeSoundFontName: String,
+    latencyMs: Float,
+    currentVersionName: String,
+    currentVersionCode: Int,
+    updateState: UpdateUiState,
+    onOpenSf2Manager: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0E1420),
+            tonalElevation = 8.dp,
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        Text(
+                            text = "PaperPiano CV · Steuerung & Einstellungen",
+                            color = Color(0xFFF8FAFC),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Audio-Latenz ${"%.1f".format(latencyMs)} ms · Aktive SF2: $activeSoundFontName",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                    ) {
+                        Text("Fertig", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = Color(0xFF1E293B))
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Two-column landscape layout
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    // LEFT COLUMN: Camera, Orientation, Calibration
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SettingsSectionCard(title = "Kamera-Linse") {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                availableLenses.forEach { lens ->
+                                    FilterChip(
+                                        selected = lens.id == selectedLensId,
+                                        onClick = { onSelectLens(lens.id) },
+                                        label = { Text(lens.label, fontSize = 12.sp) },
+                                    )
+                                }
+                            }
+                        }
+
+                        SettingsSectionCard(title = "Kamera & Erkennung drehen / spiegeln") {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                FilterChip(
+                                    selected = autoMirrorEnabled,
+                                    onClick = { onSelectMirrorMode(true, false, false) },
+                                    label = { Text("Auto", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = !autoMirrorEnabled && !mirrorX && !mirrorY,
+                                    onClick = { onSelectMirrorMode(false, false, false) },
+                                    label = { Text("Normal", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = !autoMirrorEnabled && mirrorX && mirrorY,
+                                    onClick = { onSelectMirrorMode(false, true, true) },
+                                    label = { Text("180°", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = !autoMirrorEnabled && mirrorX && !mirrorY,
+                                    onClick = { onSelectMirrorMode(false, true, false) },
+                                    label = { Text("Spiegel X", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = !autoMirrorEnabled && !mirrorX && mirrorY,
+                                    onClick = { onSelectMirrorMode(false, false, true) },
+                                    label = { Text("Spiegel Y", fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        SettingsSectionCard(title = "Kalibrierung (4 Marker)") {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = autoArucoEnabled,
+                                    onClick = onToggleAutoAruco,
+                                    label = { Text("Auto-ArUco ($visibleMarkerCount/4)", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = isLocked,
+                                    onClick = onToggleLock,
+                                    label = { Text(if (isLocked) "Fixiert ✓" else "Fixieren", fontSize = 12.sp) },
+                                )
+                                OutlinedButton(
+                                    onClick = onResetCalibration,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Reset", fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    // RIGHT COLUMN: Touch Feel, Audio/SF2, Partner-PC, App Update
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        SettingsSectionCard(title = "Anschlag-Empfindlichkeit (${(sensitivity * 100).roundToInt()}%)") {
+                            Slider(
+                                value = sensitivity,
+                                onValueChange = onSensitivityChange,
+                                valueRange = 0.1f..1.0f,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilterChip(
+                                    selected = micTriggerEnabled,
+                                    onClick = onToggleMicTrigger,
+                                    label = { Text("Mikrofon-Tap", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = sustainEnabled,
+                                    onClick = onToggleSustain,
+                                    label = { Text("Sustain-Pedal", fontSize = 12.sp) },
+                                )
+                            }
+                        }
+
+                        SettingsSectionCard(title = "SoundFonts & Partner-PC") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onOpenSf2Manager,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text("SF2-Bänke & Katalog", fontSize = 12.sp, maxLines = 1)
+                                }
+                                FilterChip(
+                                    selected = partnerLinkState != PartnerLinkState.IDLE,
+                                    onClick = onTogglePartnerLink,
+                                    label = {
+                                        val label = when (partnerLinkState) {
+                                            PartnerLinkState.IDLE -> "Partner-PC"
+                                            PartnerLinkState.CONNECTING -> "Verbinde…"
+                                            PartnerLinkState.WAITING_PC -> "Code: $partnerCode"
+                                            PartnerLinkState.PAIRED -> "PC ✓ $partnerCode"
+                                            PartnerLinkState.ERROR -> "PC Fehler"
+                                        }
+                                        Text(label, fontSize = 12.sp, maxLines = 1)
+                                    },
+                                )
+                            }
+                        }
+
+                        SettingsSectionCard(title = "App-Updates (v$currentVersionName · Build $currentVersionCode)") {
+                            val statusText = when (updateState) {
+                                is UpdateUiState.Available -> "Neue Version v${updateState.update.versionName} verfügbar!"
+                                is UpdateUiState.Downloading -> "Lädt herunter (${updateState.progress}%)…"
+                                is UpdateUiState.NeedsInstallPermission -> "Installations-Freigabe erforderlich"
+                                is UpdateUiState.ReadyToInstall -> "Update v${updateState.update.versionName} bereit zur Installation"
+                                is UpdateUiState.UpToDate -> "App ist auf dem neuesten Stand"
+                                is UpdateUiState.Error -> updateState.message
+                                else -> "Automatische Updates über GitHub Releases"
+                            }
+                            Text(
+                                text = statusText,
+                                color = if (updateState is UpdateUiState.Available || updateState is UpdateUiState.ReadyToInstall) {
+                                    Color(0xFF34D399)
+                                } else {
+                                    Color(0xFF94A3B8)
+                                },
+                                fontSize = 12.sp,
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Button(
+                                onClick = onOpenUpdateDialog,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Update-Fenster öffnen", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSectionCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(Color(0xFF131B2B), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = title,
+            color = Color(0xFFE2E8F0),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Spacer(modifier = Modifier.height(6.dp))
+        content()
+    }
+}
+
+@Composable
+private fun Sf2ManagerDialog(
+    installedSoundFonts: List<InstalledSoundFont>,
+    activeSoundFontName: String,
+    onSelectInstalled: (InstalledSoundFont) -> Unit,
     downloadingSf2Id: String?,
     downloadingSf2Progress: Int,
     onDownloadItem: (Sf2CatalogItem) -> Unit,
@@ -584,12 +852,12 @@ private fun Sf2CatalogDialog(
     onImportLocalSf2: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val filteredItems = remember(selectedCategory) {
-        if (selectedCategory == Sf2Category.ALL) {
-            SoundFontCatalog.ITEMS
-        } else {
-            SoundFontCatalog.ITEMS.filter { it.category == selectedCategory }
-        }
+    var activeTab by remember { mutableIntStateOf(0) } // 0 = Meine Bänke, 1 = Katalog
+    var selectedCategory by remember { mutableStateOf(Sf2Category.ALL) }
+
+    val filteredCatalog = remember(selectedCategory) {
+        if (selectedCategory == Sf2Category.ALL) SoundFontCatalog.ITEMS
+        else SoundFontCatalog.ITEMS.filter { it.category == selectedCategory }
     }
 
     Dialog(
@@ -600,28 +868,26 @@ private fun Sf2CatalogDialog(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .fillMaxHeight(0.88f),
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(16.dp),
             color = Color(0xFF0E1420),
-            tonalElevation = 6.dp,
+            tonalElevation = 8.dp,
         ) {
             Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
-                // Header
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "SF2 SoundFont-Katalog nach Instrument",
-                            color = Color(0xFFF1F5F9),
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = activeTab == 0,
+                            onClick = { activeTab = 0 },
+                            label = { Text("Meine SF2 (${installedSoundFonts.size})", fontSize = 12.sp) },
                         )
-                        Text(
-                            text = "Direkt laden oder Link im Browser öffnen & über „Eigene .sf2“ importieren",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 11.sp,
+                        FilterChip(
+                            selected = activeTab == 1,
+                            onClick = { activeTab = 1 },
+                            label = { Text("SF2-Katalog (${SoundFontCatalog.ITEMS.size})", fontSize = 12.sp) },
                         )
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -640,90 +906,134 @@ private fun Sf2CatalogDialog(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // Instrument category filter chips
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Sf2Category.entries.forEach { cat ->
-                        FilterChip(
-                            selected = selectedCategory == cat,
-                            onClick = { onSelectCategory(cat) },
-                            label = { Text(cat.label, fontSize = 12.sp, maxLines = 1) },
-                        )
-                    }
-                }
-
                 Spacer(modifier = Modifier.height(8.dp))
                 HorizontalDivider(color = Color(0xFF1E293B))
 
-                // Catalog list
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        val isDownloading = downloadingSf2Id == item.id
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFF131B2B), RoundedCornerShape(10.dp))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
+                if (activeTab == 0) {
+                    Text(
+                        text = "Alle importierten & geladenen .sf2-Dateien werden automatisch in Downloads/PaperPianoCV/ gesichert und bleiben auch bei einer Neuinstallation erhalten.",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(installedSoundFonts, key = { it.id }) { bank ->
+                            val isActive = bank.fileName.equals(activeSoundFontName, ignoreCase = true)
+                            val sizeMb = if (bank.sizeBytes > 0L) "%.1f MB".format(bank.sizeBytes / (1024f * 1024f)) else ""
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF131B2B), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                                     Text(
-                                        text = item.category.label.uppercase(),
-                                        color = Color(0xFF38BDF8),
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        text = item.name,
+                                        text = bank.fileName,
                                         color = Color(0xFFF8FAFC),
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
                                     )
                                     Text(
-                                        text = "${item.sizeLabel} · ${item.license}",
+                                        text = listOf(bank.sourceLabel, sizeMb).filter { it.isNotEmpty() }.joinToString(" · "),
                                         color = Color(0xFF94A3B8),
                                         fontSize = 11.sp,
                                     )
                                 }
-                                Text(
-                                    text = item.instruments,
-                                    color = Color(0xFFCBD5E1),
-                                    fontSize = 11.sp,
-                                )
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                OutlinedButton(
-                                    onClick = { onOpenUrl(item.directSf2Url ?: item.sourceUrl) },
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                ) {
-                                    Text("Link", fontSize = 12.sp)
+                                if (isActive) {
+                                    FilledTonalButton(onClick = {}, enabled = false) {
+                                        Text("Aktiv ✓", fontSize = 12.sp)
+                                    }
+                                } else {
+                                    Button(onClick = { onSelectInstalled(bank) }) {
+                                        Text("Aktivieren", fontSize = 12.sp)
+                                    }
                                 }
-                                if (item.directSf2Url != null) {
-                                    Button(
-                                        onClick = { onDownloadItem(item) },
-                                        enabled = downloadingSf2Id == null,
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Sf2Category.entries.forEach { cat ->
+                            FilterChip(
+                                selected = selectedCategory == cat,
+                                onClick = { selectedCategory = cat },
+                                label = { Text(cat.label, fontSize = 12.sp, maxLines = 1) },
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(filteredCatalog, key = { it.id }) { item ->
+                            val isDownloading = downloadingSf2Id == item.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(Color(0xFF131B2B), RoundedCornerShape(10.dp))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     ) {
                                         Text(
-                                            text = if (isDownloading) "$downloadingSf2Progress%" else "Laden",
-                                            fontSize = 12.sp,
+                                            text = item.category.label.uppercase(),
+                                            color = Color(0xFF38BDF8),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
                                         )
+                                        Text(
+                                            text = item.name,
+                                            color = Color(0xFFF8FAFC),
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        Text(
+                                            text = "${item.sizeLabel} · ${item.license}",
+                                            color = Color(0xFF94A3B8),
+                                            fontSize = 11.sp,
+                                        )
+                                    }
+                                    Text(
+                                        text = item.instruments,
+                                        color = Color(0xFFCBD5E1),
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(
+                                        onClick = { onOpenUrl(item.directSf2Url ?: item.sourceUrl) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text("Link", fontSize = 12.sp)
+                                    }
+                                    if (item.directSf2Url != null) {
+                                        Button(
+                                            onClick = { onDownloadItem(item) },
+                                            enabled = downloadingSf2Id == null,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = if (isDownloading) "$downloadingSf2Progress%" else "Laden",
+                                                fontSize = 12.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -735,7 +1045,184 @@ private fun Sf2CatalogDialog(
     }
 }
 
-/** Maps normalized camera coordinates [0..1] (already mirrored/rotated identically to PreviewView) into FILL_CENTER screen pixels. */
+@Composable
+private fun AppUpdateDialog(
+    currentVersionName: String,
+    currentVersionCode: Int,
+    updateState: UpdateUiState,
+    onCheckAgain: () -> Unit,
+    onStartDownload: (AvailableUpdate) -> Unit,
+    onOpenPermission: () -> Unit,
+    onLaunchInstall: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .widthIn(min = 360.dp, max = 540.dp)
+                .fillMaxWidth(0.84f),
+            shape = RoundedCornerShape(16.dp),
+            color = Color(0xFF0E1420),
+            tonalElevation = 10.dp,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column {
+                        Text(
+                            text = "App-Update · PaperPiano CV",
+                            color = Color(0xFFF8FAFC),
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Installierte Version: v$currentVersionName (Build $currentVersionCode)",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Schließen", fontSize = 12.sp)
+                    }
+                }
+
+                HorizontalDivider(color = Color(0xFF1E293B))
+
+                when (updateState) {
+                    is UpdateUiState.Idle, is UpdateUiState.Checking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.5.dp)
+                            Text(
+                                text = "Suche nach neuer Version auf GitHub Releases…",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+
+                    is UpdateUiState.UpToDate -> {
+                        Text(
+                            text = "Du nutzt bereits die neueste Version (v${updateState.currentVersion}).",
+                            color = Color(0xFF34D399),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Button(onClick = onCheckAgain, modifier = Modifier.fillMaxWidth()) {
+                            Text("Erneut nach Updates suchen", fontSize = 13.sp)
+                        }
+                    }
+
+                    is UpdateUiState.Available -> {
+                        val sizeMb = if (updateState.update.apkSizeBytes > 0L) {
+                            " · %.1f MB".format(updateState.update.apkSizeBytes / (1024f * 1024f))
+                        } else ""
+                        Text(
+                            text = "Neue Version v${updateState.update.versionName} (Build ${updateState.update.versionCode})$sizeMb verfügbar!",
+                            color = Color(0xFF34D399),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Deine gespeicherten SF2-SoundFonts bleiben in Downloads/PaperPianoCV sicher erhalten.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp,
+                        )
+                        Button(
+                            onClick = { onStartDownload(updateState.update) },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Update herunterladen & installieren", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    is UpdateUiState.Downloading -> {
+                        Text(
+                            text = "Lade Version v${updateState.update.versionName} herunter…",
+                            color = Color(0xFF38BDF8),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        LinearProgressIndicator(
+                            progress = { (updateState.progress / 100f).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth().height(8.dp),
+                        )
+                        val mbText = if (updateState.totalMb > 0f) {
+                            "${updateState.progress}% · ${"%.1f".format(updateState.downloadedMb)} / ${"%.1f".format(updateState.totalMb)} MB"
+                        } else {
+                            "${"%.1f".format(updateState.downloadedMb)} MB geladen…"
+                        }
+                        Text(text = mbText, color = Color(0xFFCBD5E1), fontSize = 12.sp)
+                    }
+
+                    is UpdateUiState.NeedsInstallPermission -> {
+                        Text(
+                            text = "Update v${updateState.update.versionName} ist fertig geladen!",
+                            color = Color(0xFF34D399),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Android benötigt einmalig die Freigabe „Aus dieser Quelle zulassen“. Tippe unten auf den Button, aktiviere den Schalter und geh zurück — die Installation startet dann automatisch.",
+                            color = Color(0xFFE2E8F0),
+                            fontSize = 12.sp,
+                        )
+                        Button(onClick = onOpenPermission, modifier = Modifier.fillMaxWidth()) {
+                            Text("Installations-Freigabe öffnen", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    is UpdateUiState.ReadyToInstall -> {
+                        Text(
+                            text = "Update v${updateState.update.versionName} ist bereit!",
+                            color = Color(0xFF34D399),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Hinweis beim ersten Umstieg auf die feste Signatur: Falls Android einmalig einen Paketkonflikt meldet, App kurz deinstallieren & APK installieren – deine SF2-Dateien bleiben in Downloads/PaperPianoCV erhalten. Alle weiteren Updates laufen direkt drüber!",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                        )
+                        Button(onClick = onLaunchInstall, modifier = Modifier.fillMaxWidth()) {
+                            Text("Jetzt installieren", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    is UpdateUiState.Error -> {
+                        Text(
+                            text = updateState.message,
+                            color = Color(0xFFF87171),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Button(onClick = onCheckAgain, modifier = Modifier.fillMaxWidth()) {
+                            Text("Erneut versuchen", fontSize = 13.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun camNormToViewPx(
     camX: Float,
     camY: Float,
@@ -756,7 +1243,6 @@ private fun camNormToViewPx(
     }
 }
 
-/** Inverse of [camNormToViewPx]: maps screen touch pixels back into normalized camera [0..1] space. */
 private fun viewPxToCamNorm(
     px: Float,
     py: Float,

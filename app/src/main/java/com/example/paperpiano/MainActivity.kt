@@ -28,6 +28,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.paperpiano.audio.AcousticTapMonitor
+import com.example.paperpiano.audio.InstalledSoundFont
 import com.example.paperpiano.audio.NativeAudioEngine
 import com.example.paperpiano.audio.Sf2CatalogItem
 import com.example.paperpiano.camera.CameraLensOption
@@ -50,6 +51,7 @@ import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Mat
 import org.opencv.imgproc.Imgproc
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private val audioEngine = NativeAudioEngine()
@@ -64,6 +66,8 @@ class MainActivity : ComponentActivity() {
 
     private var presetsState by mutableStateOf(NativeAudioEngine.GM_QUICK_PRESETS)
     private var selectedPresetIdx by mutableIntStateOf(0)
+    private var installedSoundFonts by mutableStateOf<List<InstalledSoundFont>>(emptyList())
+    private var activeSoundFontName by mutableStateOf("Standard-Synth")
     private var downloadingSf2Id by mutableStateOf<String?>(null)
     private var downloadingSf2Progress by mutableIntStateOf(0)
     private var isLocked by mutableStateOf(false)
@@ -83,11 +87,11 @@ class MainActivity : ComponentActivity() {
     private var mirrorX by mutableStateOf(false)
     private var mirrorY by mutableStateOf(false)
     private var updateState by mutableStateOf<UpdateUiState>(UpdateUiState.Idle)
+    private var pendingInstallApk: File? = null
+    private var pendingInstallUpdate: AvailableUpdate? = null
     private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
     private var partnerCode by mutableStateOf("")
 
-    // Thread-safe mirror flags read on CameraX background analyzer thread so the ENTIRE pipeline
-    // (ArUco, MediaPipe HandTracker, Shadow-Contact, Key-Mapping AND PreviewView) inverts together!
     @Volatile
     private var activeMirrorX: Boolean = false
 
@@ -114,7 +118,6 @@ class MainActivity : ComponentActivity() {
         Point2f(0.045f, 0.78f), // Bottom-Left
     )
 
-    // Keeps CameraX ImageAnalysis rotation 100% synced whenever the phone rotates 180° in sensorLandscape
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
@@ -132,6 +135,7 @@ class MainActivity : ComponentActivity() {
                 presetsState = loaded
                 selectedPresetIdx = 0
                 audioEngine.setPreset(0)
+                refreshInstalledSoundFonts()
             }
         }
     }
@@ -166,8 +170,8 @@ class MainActivity : ComponentActivity() {
         lastDisplayRotation = currentDisplayRotation()
         displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
-        // Automatically check GitHub Releases for a newer APK on startup
-        checkForAppUpdateSilently()
+        // Check silently for a newer GitHub Release APK on launch
+        checkForAppUpdate(showChecking = false)
 
         audioEngine.start()
         audioEngine.loadPersistedOrBundledSoundFont(this)?.let { restoredPresets ->
@@ -177,6 +181,7 @@ class MainActivity : ComponentActivity() {
                 audioEngine.setPreset(0)
             }
         }
+        refreshInstalledSoundFonts()
 
         handTracker = HandTracker(this) { tips ->
             val lumaFrame = latestLumaSnapshot
@@ -238,12 +243,10 @@ class MainActivity : ComponentActivity() {
                 val mx = activeMirrorX
                 val my = activeMirrorY
 
-                // Transform source bitmap identically to PreviewView (rotation + mirrorX/mirrorY)
-                // BEFORE OpenCV ArUco, MediaPipe HandTracker, and Shadow-Contact analysis!
+                // Transform source bitmap identically to PreviewView BEFORE ArUco, MediaPipe & Shadow analysis
                 val bitmap = transformCameraBitmap(rawBitmap, rotation, mx, my)
                 val ts = System.currentTimeMillis()
 
-                // Track real camera frame aspect ratio so PreviewView FILL_CENTER aligns pixel-for-pixel
                 if (bitmap.height > 0) {
                     val ratio = bitmap.width.toFloat() / bitmap.height.toFloat()
                     if (kotlin.math.abs(ratio - cameraAspectRatio) > 0.01f) {
@@ -251,10 +254,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Capture compact 160x90 grayscale snapshot from the ALREADY-oriented bitmap
                 latestLumaSnapshot = captureLumaSnapshot(bitmap)
 
-                // Continuous self-calibration from the 4 printed ArUco markers (~30 Hz)
                 if (autoArucoEnabled && !arucoHomography.isLocked) {
                     arucoFrameSkip = (arucoFrameSkip + 1) % 2
                     if (arucoFrameSkip == 0) {
@@ -269,7 +270,6 @@ class MainActivity : ComponentActivity() {
                         runOnUiThread {
                             visibleMarkerIds = res.visibleMarkerIds
                             if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
-                                // Invert BOTH PreviewView AND source analysis bitmap cleanly once!
                                 setMirrorState(
                                     newX = activeMirrorX xor res.requestFlipX,
                                     newY = activeMirrorY xor res.requestFlipY,
@@ -311,6 +311,17 @@ class MainActivity : ComponentActivity() {
                     selectedPresetIdx = idx
                     val program = presetsState.getOrNull(idx)?.gmProgram ?: idx
                     audioEngine.setPreset(program)
+                },
+                installedSoundFonts = installedSoundFonts,
+                activeSoundFontName = activeSoundFontName,
+                onSelectInstalledSf2 = { bank ->
+                    val loaded = audioEngine.loadInstalledSoundFont(this, bank)
+                    if (!loaded.isNullOrEmpty()) {
+                        presetsState = loaded
+                        selectedPresetIdx = 0
+                        audioEngine.setPreset(0)
+                        refreshInstalledSoundFonts()
+                    }
                 },
                 onImportSf2 = { sf2PickerLauncher.launch(arrayOf("*/*")) },
                 downloadingSf2Id = downloadingSf2Id,
@@ -383,37 +394,18 @@ class MainActivity : ComponentActivity() {
                 mirrorX = mirrorX,
                 mirrorY = mirrorY,
                 autoMirrorEnabled = autoMirrorEnabled,
-                onCycleMirror = {
-                    // Cycle: Auto-Flip -> 180° -> Spiegel X -> Spiegel Y -> Normal -> Auto-Flip
-                    when {
-                        autoMirrorEnabled -> {
-                            autoMirrorEnabled = false
-                            setMirrorState(newX = true, newY = true)
-                        }
-                        mirrorX && mirrorY -> {
-                            setMirrorState(newX = true, newY = false)
-                        }
-                        mirrorX && !mirrorY -> {
-                            setMirrorState(newX = false, newY = true)
-                        }
-                        !mirrorX && mirrorY -> {
-                            setMirrorState(newX = false, newY = false)
-                        }
-                        else -> {
-                            autoMirrorEnabled = true
-                            setMirrorState(newX = false, newY = false)
-                        }
-                    }
+                onSelectMirrorMode = { auto, flipX, flipY ->
+                    autoMirrorEnabled = auto
+                    setMirrorState(newX = flipX, newY = flipY)
                     arucoHomography.resetMemory()
                 },
+                currentVersionName = appUpdater.currentVersionName(),
+                currentVersionCode = appUpdater.currentVersionCode(),
                 updateState = updateState,
-                onTriggerUpdate = {
-                    when (val st = updateState) {
-                        is UpdateUiState.Available -> startApkDownload(st.update)
-                        is UpdateUiState.Idle, is UpdateUiState.Error -> checkForAppUpdateSilently(showChecking = true)
-                        else -> Unit
-                    }
-                },
+                onCheckForUpdate = { checkForAppUpdate(showChecking = true) },
+                onStartUpdateDownload = { startApkDownload(it) },
+                onOpenInstallPermission = { appUpdater.openInstallPermissionSettings() },
+                onInstallDownloadedApk = { triggerPendingApkInstall() },
                 onUpdateCorners = { newCorners ->
                     autoArucoEnabled = false
                     visibleMarkerIds = emptySet()
@@ -459,6 +451,11 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    private fun refreshInstalledSoundFonts() {
+        installedSoundFonts = audioEngine.listAvailableSoundFonts(this)
+        activeSoundFontName = audioEngine.activeSoundFontName
     }
 
     private fun setMirrorState(newX: Boolean, newY: Boolean) {
@@ -513,6 +510,7 @@ class MainActivity : ComponentActivity() {
                 presetsState = loaded
                 selectedPresetIdx = 0
                 audioEngine.setPreset(0)
+                refreshInstalledSoundFonts()
             }
             downloadingSf2Id = null
             downloadingSf2Progress = 0
@@ -525,32 +523,59 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkForAppUpdateSilently(showChecking: Boolean = false) {
+    private fun checkForAppUpdate(showChecking: Boolean) {
         if (showChecking) updateState = UpdateUiState.Checking
         lifecycleScope.launch {
-            val found = appUpdater.checkForUpdate()
-            updateState = if (found != null) {
-                UpdateUiState.Available(found)
-            } else {
-                UpdateUiState.Idle
+            val result = appUpdater.checkForUpdate()
+            result.onSuccess { found ->
+                updateState = if (found != null) {
+                    UpdateUiState.Available(found)
+                } else if (showChecking) {
+                    UpdateUiState.UpToDate(appUpdater.currentVersionName(), appUpdater.currentVersionCode())
+                } else {
+                    UpdateUiState.Idle
+                }
+            }.onFailure { err ->
+                if (showChecking) {
+                    updateState = UpdateUiState.Error(err.message ?: "Update-Prüfung fehlgeschlagen.")
+                }
             }
         }
     }
 
     private fun startApkDownload(update: AvailableUpdate) {
-        updateState = UpdateUiState.Downloading(update.versionName, 0)
+        updateState = UpdateUiState.Downloading(update, 0, 0f, update.apkSizeBytes / (1024f * 1024f))
         lifecycleScope.launch {
-            val res = appUpdater.downloadAndInstall(update) { pct ->
+            val result = appUpdater.downloadApk(update) { pct, dlMb, totalMb ->
                 runOnUiThread {
-                    updateState = UpdateUiState.Downloading(update.versionName, pct)
+                    updateState = UpdateUiState.Downloading(update, pct, dlMb, totalMb)
                 }
             }
-            updateState = if (res.isSuccess) {
-                UpdateUiState.Available(update)
-            } else {
-                UpdateUiState.Error("Update fehlgeschlagen")
+            result.onSuccess { apkFile ->
+                pendingInstallApk = apkFile
+                pendingInstallUpdate = update
+                if (appUpdater.canInstallApks()) {
+                    updateState = UpdateUiState.ReadyToInstall(update, apkFile)
+                    appUpdater.launchApkInstaller(apkFile)
+                } else {
+                    updateState = UpdateUiState.NeedsInstallPermission(update, apkFile)
+                }
+            }.onFailure { err ->
+                updateState = UpdateUiState.Error(err.message ?: "APK-Download fehlgeschlagen.")
             }
         }
+    }
+
+    private fun triggerPendingApkInstall() {
+        val file = pendingInstallApk ?: return
+        val upd = pendingInstallUpdate ?: return
+        if (!appUpdater.canInstallApks()) {
+            updateState = UpdateUiState.NeedsInstallPermission(upd, file)
+            appUpdater.openInstallPermissionSettings()
+            return
+        }
+        updateState = UpdateUiState.ReadyToInstall(upd, file)
+        appUpdater.launchApkInstaller(file)
     }
 
     override fun onPause() {
@@ -566,6 +591,12 @@ class MainActivity : ComponentActivity() {
         keepScreenAwake()
         enterImmersiveMode()
         syncDisplayRotationWithCamera()
+        // Auto-resume APK installation the instant user returns from "Allow from this source"!
+        val st = updateState
+        if (st is UpdateUiState.NeedsInstallPermission && appUpdater.canInstallApks()) {
+            updateState = UpdateUiState.ReadyToInstall(st.update, st.apkFile)
+            appUpdater.launchApkInstaller(st.apkFile)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -636,11 +667,6 @@ class MainActivity : ComponentActivity() {
         return LumaSnapshot(sw, sh, luma)
     }
 
-    /**
-     * Measures how tightly the fingertip meets its own contact shadow on the printed paper.
-     * - Hovering finger: bright illuminated paper separates tip from detached shadow -> low score (~0.1..0.3)
-     * - Touching paper: dark contact shadow converges directly at the fingertip tip -> high score (~0.5..0.95)
-     */
     private fun measureFingertipShadowContact(frame: LumaSnapshot, xNorm: Float, yNorm: Float): Float {
         val cx = (xNorm * frame.width).toInt().coerceIn(3, frame.width - 4)
         val cy = (yNorm * frame.height).toInt().coerceIn(3, frame.height - 4)
@@ -678,7 +704,7 @@ class MainActivity : ComponentActivity() {
         val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.22f)
 
         val peakDarkening = ((paperRef - minContact) / paperRef).coerceIn(0f, 1f)
-        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceAtLeast(0f).coerceIn(0f, 1f)
+        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceIn(0f, 1f)
         return (peakDarkening * 0.65f + meanDarkening * 0.35f).coerceIn(0f, 1f)
     }
 

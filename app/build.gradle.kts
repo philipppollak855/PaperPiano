@@ -33,6 +33,19 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val fixedKeystore = file("paperpiano-debug.p12")
+            if (fixedKeystore.exists()) {
+                storeFile = fixedKeystore
+                storePassword = "android"
+                keyAlias = "paperpianodebug"
+                keyPassword = "android"
+                storeType = "PKCS12"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
@@ -43,6 +56,7 @@ android {
         }
         debug {
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
