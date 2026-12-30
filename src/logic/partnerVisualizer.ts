@@ -1,6 +1,7 @@
 export type PartnerMessage =
   | { type: 'noteOn'; midi: number; velocity: number; timestampMs: number }
   | { type: 'noteOff'; midi: number; timestampMs: number }
+  | { type: 'allNotesOff' }
   | { type: 'sustain'; enabled: boolean }
   | { type: 'preset'; presetId: string }
   | { type: 'ping'; timestampMs: number };
@@ -140,6 +141,10 @@ export function parsePartnerMessage(raw: unknown): PartnerMessage | null {
         midi,
         timestampMs: typeof rec.timestampMs === 'number' ? rec.timestampMs : Date.now(),
       };
+    }
+
+    if (rec.type === 'allNotesOff') {
+      return { type: 'allNotesOff' };
     }
 
     if (rec.type === 'sustain' && typeof rec.enabled === 'boolean') {

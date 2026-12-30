@@ -1,8 +1,12 @@
 package com.example.paperpiano
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -18,6 +22,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.paperpiano.audio.AcousticTapMonitor
 import com.example.paperpiano.audio.NativeAudioEngine
+import com.example.paperpiano.camera.CameraLensOption
 import com.example.paperpiano.camera.CameraPipeline
 import com.example.paperpiano.logic.FingerKeyboardSample
 import com.example.paperpiano.logic.KeyboardMapper
@@ -28,6 +33,7 @@ import com.example.paperpiano.ui.PaperPianoHud
 import com.example.paperpiano.vision.ArucoHomography
 import com.example.paperpiano.vision.FingertipPoint
 import com.example.paperpiano.vision.HandTracker
+import com.example.paperpiano.vision.Point2f
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Mat
@@ -45,20 +51,36 @@ class MainActivity : ComponentActivity() {
     private var presetsState by mutableStateOf(NativeAudioEngine.GM_QUICK_PRESETS)
     private var selectedPresetIdx by mutableIntStateOf(0)
     private var isLocked by mutableStateOf(false)
-    private var useUltraWide by mutableStateOf(true)
-    private var micTriggerEnabled by mutableStateOf(false)
+    private var availableLenses by mutableStateOf(listOf(CameraPipeline.DEFAULT_MAIN_LENS))
+    private var selectedLensId by mutableStateOf<String?>(null)
+    private var micTriggerEnabled by mutableStateOf(true)
     private var sustainEnabled by mutableStateOf(false)
-    private var sensitivity by mutableFloatStateOf(0.65f)
+    private var sensitivity by mutableFloatStateOf(0.55f)
     private var fps by mutableIntStateOf(60)
     private var activeMidiNotes by mutableStateOf<Set<Int>>(emptySet())
     private var latestFingertips by mutableStateOf<List<FingertipPoint>>(emptyList())
-    private var quadCorners by mutableStateOf<List<com.example.paperpiano.vision.Point2f>>(emptyList())
+    private var quadCorners by mutableStateOf<List<Point2f>>(emptyList())
     private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
     private var partnerCode by mutableStateOf("")
+
+    private class LumaSnapshot(val width: Int, val height: Int, val luma: FloatArray)
+
+    @Volatile
+    private var latestLumaSnapshot: LumaSnapshot? = null
+
+    @Volatile
+    private var autoArucoEnabled = true
 
     private var frameCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
     private var previewView: PreviewView? = null
+
+    private val defaultQuadCorners = listOf(
+        Point2f(0.085f, 0.25f), // Top-Left
+        Point2f(0.915f, 0.25f), // Top-Right
+        Point2f(0.955f, 0.78f), // Bottom-Right
+        Point2f(0.045f, 0.78f), // Bottom-Left
+    )
 
     private val sf2PickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -79,15 +101,25 @@ class MainActivity : ComponentActivity() {
         if (granted[Manifest.permission.CAMERA] == true) {
             bindCamera()
         }
+        if (granted[Manifest.permission.RECORD_AUDIO] == true && micTriggerEnabled) {
+            acousticMonitor.start(lifecycleScope)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        keepScreenAwake()
         enterImmersiveMode()
         OpenCVLoader.initLocal()
 
         arucoHomography = ArucoHomography()
+        val restoredCorners = loadSavedCorners()
+        if (restoredCorners != null) {
+            arucoHomography.updateManualCorners(restoredCorners)
+            autoArucoEnabled = false
+        }
         quadCorners = arucoHomography.corners
+
         audioEngine.start()
         audioEngine.loadPersistedOrBundledSoundFont(this)?.let { restoredPresets ->
             if (restoredPresets.isNotEmpty()) {
@@ -98,12 +130,36 @@ class MainActivity : ComponentActivity() {
         }
 
         handTracker = HandTracker(this) { tips ->
-            latestFingertips = tips
-            val mappedSamples = tips.mapNotNull { tip ->
-                val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
-                FingerKeyboardSample(tip.fingerId, kbPt.x, kbPt.y, -tip.zDepth, tip.timestampMs)
+            val lumaFrame = latestLumaSnapshot
+            val nowMs = System.currentTimeMillis()
+            val enrichedTips = tips.map { tip ->
+                val shadow = if (lumaFrame != null) {
+                    measureFingertipShadowContact(lumaFrame, tip.xNorm, tip.yNorm)
+                } else {
+                    0.35f
+                }
+                tip.copy(shadowContact = shadow)
             }
-            val events = keyboardMapper.processFrame(mappedSamples, acousticMonitor.latestPeak)
+            latestFingertips = enrichedTips
+
+            val mappedSamples = enrichedTips.mapNotNull { tip ->
+                val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
+                FingerKeyboardSample(
+                    fingerId = tip.fingerId,
+                    u = kbPt.x,
+                    v = kbPt.y,
+                    z = -tip.zDepth,
+                    knuckleDip = tip.knuckleDip,
+                    shadowContact = tip.shadowContact,
+                    timestampMs = tip.timestampMs,
+                )
+            }
+            val tapStrength = if (micTriggerEnabled) acousticMonitor.recentTapStrength(nowMs) else 0f
+            val (events, consumedMicTap) = keyboardMapper.processFrame(mappedSamples, tapStrength)
+            if (consumedMicTap) {
+                acousticMonitor.consumeTap()
+            }
+            val hadActive = activeMidiNotes.isNotEmpty()
             val updatedActive = activeMidiNotes.toMutableSet()
             for (ev in events) {
                 when (ev) {
@@ -119,33 +175,52 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            if (hadActive && updatedActive.isEmpty()) {
+                partnerStream.sendAllNotesOff()
+            }
             activeMidiNotes = updatedActive
         }
 
-        cameraPipeline = CameraPipeline(this) { imageProxy ->
-            val bitmap = imageProxy.toBitmap()
-            val ts = System.currentTimeMillis()
-            if (!arucoHomography.isLocked) {
-                val rgba = Mat()
-                val gray = Mat()
-                Utils.bitmapToMat(bitmap, rgba)
-                Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                if (arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)) {
-                    quadCorners = arucoHomography.corners
-                }
-                rgba.release()
-                gray.release()
-            }
-            handTracker.detectAsync(bitmap, ts)
-            imageProxy.close()
+        cameraPipeline = CameraPipeline(
+            context = this,
+            onFrame = { imageProxy ->
+                val rawBitmap = imageProxy.toBitmap()
+                val rotation = imageProxy.imageInfo.rotationDegrees
+                val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+                val ts = System.currentTimeMillis()
 
-            frameCounter++
-            if (ts - lastFpsWindowMs >= 1000L) {
-                fps = frameCounter
-                frameCounter = 0
-                lastFpsWindowMs = ts
-            }
-        }
+                // Capture compact 160x90 grayscale snapshot for real-time fingertip shadow contact analysis
+                latestLumaSnapshot = captureLumaSnapshot(bitmap)
+
+                if (!arucoHomography.isLocked && autoArucoEnabled) {
+                    val rgba = Mat()
+                    val gray = Mat()
+                    Utils.bitmapToMat(bitmap, rgba)
+                    Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                    if (arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)) {
+                        val updated = arucoHomography.corners
+                        runOnUiThread { quadCorners = updated }
+                    }
+                    rgba.release()
+                    gray.release()
+                }
+                handTracker.detectAsync(bitmap, ts)
+                imageProxy.close()
+
+                frameCounter++
+                if (ts - lastFpsWindowMs >= 1000L) {
+                    fps = frameCounter
+                    frameCounter = 0
+                    lastFpsWindowMs = ts
+                }
+            },
+            onLensesDiscovered = { lenses, activeId ->
+                runOnUiThread {
+                    availableLenses = lenses
+                    selectedLensId = activeId
+                }
+            },
+        )
 
         setContent {
             val activeLabel = remember(activeMidiNotes) {
@@ -166,10 +241,21 @@ class MainActivity : ComponentActivity() {
                     isLocked = !isLocked
                     arucoHomography.isLocked = isLocked
                     cameraPipeline.setFocusAndExposureLock(isLocked)
+                    if (isLocked) saveCorners(quadCorners)
                 },
-                useUltraWide = useUltraWide,
-                onToggleUltraWide = {
-                    useUltraWide = !useUltraWide
+                onResetCalibration = {
+                    isLocked = false
+                    arucoHomography.isLocked = false
+                    autoArucoEnabled = true
+                    arucoHomography.updateManualCorners(defaultQuadCorners)
+                    quadCorners = arucoHomography.corners
+                    cameraPipeline.setFocusAndExposureLock(false)
+                    clearSavedCorners()
+                },
+                availableLenses = availableLenses,
+                selectedLensId = selectedLensId,
+                onSelectLens = { lensId ->
+                    selectedLensId = lensId
                     bindCamera()
                 },
                 micTriggerEnabled = micTriggerEnabled,
@@ -195,11 +281,13 @@ class MainActivity : ComponentActivity() {
                 keys = keyboardMapper.keys,
                 activeMidiNotes = activeMidiNotes,
                 quadCorners = quadCorners,
-                onDragCorner = { index, pt ->
-                    val mutable = quadCorners.toMutableList()
-                    mutable[index] = pt
-                    arucoHomography.updateManualCorners(mutable)
+                onUpdateCorners = { newCorners ->
+                    autoArucoEnabled = false
+                    arucoHomography.updateManualCorners(newCorners)
                     quadCorners = arucoHomography.corners
+                },
+                onFinishCornerDrag = {
+                    saveCorners(quadCorners)
                 },
                 fingertips = latestFingertips,
                 partnerLinkState = partnerLinkState,
@@ -223,6 +311,9 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         PreviewView(ctx).also { view ->
+                            view.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            view.scaleType = PreviewView.ScaleType.FILL_CENTER
+                            view.keepScreenOn = true
                             previewView = view
                             requestPermissionsAndBind()
                         }
@@ -232,19 +323,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        if (activeMidiNotes.isNotEmpty()) {
+            activeMidiNotes = emptySet()
+            partnerStream.sendAllNotesOff()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        keepScreenAwake()
+        enterImmersiveMode()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            keepScreenAwake()
+            enterImmersiveMode()
+        }
+    }
+
+    private fun keepScreenAwake() {
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
+    private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
+        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+        return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
+    private fun saveCorners(corners: List<Point2f>) {
+        if (corners.size != 4) return
+        val prefs = getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
+        val encoded = corners.joinToString(",") { "${it.x}:${it.y}" }
+        prefs.edit().putString("quad_corners", encoded).apply()
+    }
+
+    private fun clearSavedCorners() {
+        getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
+            .edit()
+            .remove("quad_corners")
+            .apply()
+    }
+
+    private fun loadSavedCorners(): List<Point2f>? {
+        val encoded = getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
+            .getString("quad_corners", null) ?: return null
+        val parts = encoded.split(",")
+        if (parts.size != 4) return null
+        return try {
+            parts.map { pair ->
+                val xy = pair.split(":")
+                Point2f(xy[0].toFloat().coerceIn(0.01f, 0.99f), xy[1].toFloat().coerceIn(0.05f, 0.98f))
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun captureLumaSnapshot(bitmap: Bitmap): LumaSnapshot {
+        val sw = 160
+        val sh = 90
+        val scaled = Bitmap.createScaledBitmap(bitmap, sw, sh, false)
+        val pixels = IntArray(sw * sh)
+        scaled.getPixels(pixels, 0, sw, 0, 0, sw, sh)
+        if (scaled !== bitmap) scaled.recycle()
+        val luma = FloatArray(sw * sh)
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
+        }
+        return LumaSnapshot(sw, sh, luma)
+    }
+
+    /**
+     * Measures how tightly the fingertip meets its own contact shadow on the printed paper.
+     * - Hovering finger: bright illuminated paper separates tip from detached shadow -> low score (~0.1..0.3)
+     * - Touching paper: dark contact shadow converges directly at the fingertip tip -> high score (~0.5..0.95)
+     */
+    private fun measureFingertipShadowContact(frame: LumaSnapshot, xNorm: Float, yNorm: Float): Float {
+        val cx = (xNorm * frame.width).toInt().coerceIn(3, frame.width - 4)
+        val cy = (yNorm * frame.height).toInt().coerceIn(3, frame.height - 4)
+
+        // 1. Inner contact ring right around/ahead of the fingertip (radius 2..3 px)
+        var minContact = 1.0f
+        var sumContact = 0f
+        var contactCount = 0
+        for (dy in -3..2) {
+            for (dx in -3..3) {
+                val distSq = dx * dx + dy * dy
+                if (distSq in 2..10) {
+                    val v = frame.luma[(cy + dy) * frame.width + (cx + dx)]
+                    if (v < minContact) minContact = v
+                    sumContact += v
+                    contactCount++
+                }
+            }
+        }
+        val avgContact = if (contactCount > 0) sumContact / contactCount else 0.5f
+
+        // 2. Outer paper reference ring (radius 6..9 px) -> use upper bright quartile to ignore black keys/finger
+        val refSamples = FloatArray(32)
+        var refCount = 0
+        for (dy in -8..8 step 2) {
+            for (dx in -8..8 step 2) {
+                val distSq = dx * dx + dy * dy
+                if (distSq in 36..85 && refCount < refSamples.size) {
+                    val px = (cx + dx).coerceIn(0, frame.width - 1)
+                    val py = (cy + dy).coerceIn(0, frame.height - 1)
+                    refSamples[refCount++] = frame.luma[py * frame.width + px]
+                }
+            }
+        }
+        if (refCount == 0) return 0f
+        refSamples.sort(0, refCount)
+        val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.22f)
+
+        // Contrast between bright paper and immediate fingertip contact shadow
+        val peakDarkening = ((paperRef - minContact) / paperRef).coerceIn(0f, 1f)
+        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceIn(0f, 1f)
+        return (peakDarkening * 0.65f + meanDarkening * 0.35f).coerceIn(0f, 1f)
+    }
+
     private fun requestPermissionsAndBind() {
         val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
             PackageManager.PERMISSION_GRANTED
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         if (hasCam) {
             bindCamera()
-        } else {
+        }
+        if (hasMic && micTriggerEnabled) {
+            acousticMonitor.start(lifecycleScope)
+        }
+        if (!hasCam || !hasMic) {
             permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
         }
     }
 
     private fun bindCamera() {
         val pv = previewView ?: return
-        cameraPipeline.bind(this, pv.surfaceProvider, useUltraWide, isLocked)
+        cameraPipeline.bind(this, pv, selectedLensId, isLocked)
     }
 
     private fun enterImmersiveMode() {
@@ -257,6 +481,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         partnerStream.disconnect()
         acousticMonitor.stop()
         cameraPipeline.release()

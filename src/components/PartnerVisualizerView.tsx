@@ -402,6 +402,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   demoPlayingRef.current = demoPlaying;
   const pcAudioRef = useRef<boolean>(pcAudioEnabled);
   pcAudioRef.current = pcAudioEnabled;
+  const sustainRef = useRef<boolean>(sustainEnabled);
+  sustainRef.current = sustainEnabled;
 
   const playheadMsRef = useRef<number>(INITIAL_SHOWCASE_MS);
   const lastFrameTimeRef = useRef<number>(0);
@@ -636,11 +638,23 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       // 3B. Live Rising Crystal Ribbons (from Android 5-digit code, Live-HUD, or direct play)
       const ribbons = liveRibbonsRef.current;
       const keepRibbons: LiveRibbonNote[] = [];
+      const maxHoldMs = sustainRef.current ? 10000 : 5000;
       for (const r of ribbons) {
         const rect = byMidi.get(r.midi);
         if (!rect) continue;
 
         const ageStart = Math.max(0, nowMs - r.startMs);
+        // Safety guard: auto-close orphaned ribbons if a network noteOff packet was lost
+        if (r.endMs === null && ageStart > maxHoldMs) {
+          r.endMs = r.startMs + maxHoldMs;
+          if (liveHeldNotesRef.current.get(r.midi)?.id === r.id) {
+            liveHeldNotesRef.current.delete(r.midi);
+          }
+          if (pcAudioRef.current) {
+            onStopNote(r.midi);
+          }
+        }
+
         const ageEnd = r.endMs === null ? 0 : Math.max(0, nowMs - r.endMs);
         const yTop = strikeY - ageStart * RIBBON_SPEED_PX_PER_MS;
         const yBottom = strikeY - ageEnd * RIBBON_SPEED_PX_PER_MS;
@@ -919,6 +933,20 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     rafIdRef.current = window.requestAnimationFrame(tick);
   }, [demoScore, onStopNote, renderFrame]);
 
+  const releaseAllLiveNotes = useCallback(() => {
+    const now = performance.now();
+    for (const [midi, ribbon] of liveHeldNotesRef.current.entries()) {
+      ribbon.endMs = now;
+      if (pcAudioRef.current) {
+        onStopNote(midi);
+      }
+    }
+    liveHeldNotesRef.current.clear();
+    for (const r of liveRibbonsRef.current) {
+      if (r.endMs === null) r.endMs = now;
+    }
+  }, [onStopNote]);
+
   // Handle incoming MIDI events (from 5-digit WSS Relay, BroadcastChannel, or direct play)
   const handleExternalPartnerMessage = useCallback(
     (msg: PartnerMessage) => {
@@ -952,11 +980,14 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           onStopNote(msg.midi);
         }
         ensureLoopRunning();
+      } else if (msg.type === 'allNotesOff') {
+        releaseAllLiveNotes();
+        ensureLoopRunning();
       } else if (msg.type === 'sustain') {
         onSetRemoteSustain(msg.enabled);
       }
     },
-    [emitKeyBurst, ensureLoopRunning, onPlayNote, onSetRemoteSustain, onStopNote]
+    [emitKeyBurst, ensureLoopRunning, onPlayNote, onSetRemoteSustain, onStopNote, releaseAllLiveNotes]
   );
 
   useEffect(() => {
@@ -1069,6 +1100,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       if (ev) onStopNote(ev.midi);
     }
     activeDemoNoteIdsRef.current.clear();
+    releaseAllLiveNotes();
+    liveRibbonsRef.current = [];
     stardustRef.current = [];
     streaksRef.current = [];
     mistsRef.current = [];
@@ -1152,11 +1185,14 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       if (!isValidPairingCode(clean)) return;
 
       relayRef.current?.disconnect();
+      releaseAllLiveNotes();
+      liveRibbonsRef.current = [];
       const client = new PartnerWssRelayClient('partner_pc', {
         onStateChange: (nextState, peerLabel) => {
           setRelayStatus(nextState);
           if (peerLabel) setPairedPeerLabel(peerLabel);
           if (nextState === 'connected') {
+            releaseAllLiveNotes();
             setDemoPlaying(false);
             demoPlayingRef.current = false;
             setMode('live');
@@ -1177,7 +1213,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       relayRef.current = client;
       client.connect(clean);
     },
-    [handleExternalPartnerMessage]
+    [handleExternalPartnerMessage, releaseAllLiveNotes]
   );
 
   useEffect(() => {
@@ -1200,6 +1236,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     ) {
       relayRef.current?.disconnect();
       relayRef.current = null;
+      releaseAllLiveNotes();
       setRelayStatus('idle');
       setPairedPeerLabel('');
       return;

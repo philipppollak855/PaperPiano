@@ -116,10 +116,25 @@ export default function App() {
 
   // Vision & Calibration state
   const [cameraMode, setCameraMode] = useState<'studio' | 'webcam'>('studio');
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState<string>('');
   const [ultraWideZoom, setUltraWideZoom] = useState<boolean>(true);
   const [focusAeLocked, setFocusAeLocked] = useState<boolean>(false);
   const [isLocked, setIsLocked] = useState<boolean>(false);
-  const [quadCorners, setQuadCorners] = useState<QuadCorners>(DEFAULT_NORMALIZED_QUAD);
+  const [quadCorners, setQuadCorners] = useState<QuadCorners>(() => {
+    try {
+      const saved = localStorage.getItem('paperpiano_quad_v1');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed) && parsed.length === 4) {
+          return [parsed[0], parsed[1], parsed[2], parsed[3]] as QuadCorners;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_NORMALIZED_QUAD;
+  });
   const [demoHandsActive, setDemoHandsActive] = useState<boolean>(false);
 
   // Trigger & Synth controls
@@ -320,45 +335,144 @@ export default function App() {
     });
   };
 
+  const handleQuadCornersChange = useCallback((next: QuadCorners) => {
+    setQuadCorners(next);
+    try {
+      localStorage.setItem('paperpiano_quad_v1', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
   const handleAutoArucoReset = () => {
     setIsLocked(false);
     setQuadCorners(DEFAULT_NORMALIZED_QUAD);
-    showNotice('ArUco-Marker IDs 0–3 ausgerichtet (3×3 Homography aktualisiert).');
+    try {
+      localStorage.removeItem('paperpiano_quad_v1');
+    } catch {
+      // ignore
+    }
+    showNotice('ArUco-Marker IDs 0–3 zurückgesetzt (3×3 Homography aktualisiert).');
   };
+
+  // Keep screen awake (prevent lock screen) via Screen Wake Lock API
+  useEffect(() => {
+    let wakeLock: { release: () => Promise<void> } | null = null;
+    const requestWakeLock = async () => {
+      try {
+        const nav = navigator as Navigator & {
+          wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+        };
+        if (nav.wakeLock && document.visibilityState === 'visible') {
+          wakeLock = await nav.wakeLock.request('screen');
+        }
+      } catch {
+        // Wake Lock not supported or denied in iframe
+      }
+    };
+    void requestWakeLock();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void requestWakeLock();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      void wakeLock?.release();
+    };
+  }, []);
+
+  // Start or automatically reload live camera stream for a specific deviceId
+  const startCameraStream = useCallback(
+    async (deviceId?: string) => {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        showNotice('Kamera-API im Browser nicht verfügbar — Studio-Simulation bleibt aktiv.');
+        return false;
+      }
+
+      // Cleanly stop previous tracks before reopening so the feed always reloads immediately
+      if (camStreamRef.current) {
+        camStreamRef.current.getTracks().forEach((t) => t.stop());
+        camStreamRef.current = null;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = null;
+      }
+
+      const videoConstraints: MediaTrackConstraints = deviceId
+        ? {
+            deviceId: { exact: deviceId },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+          }
+        : {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 60 },
+          };
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: false,
+        });
+        camStreamRef.current = stream;
+
+        const activeTrack = stream.getVideoTracks()[0];
+        const activeId = activeTrack?.getSettings()?.deviceId ?? deviceId ?? '';
+        if (activeId) setSelectedCameraId(activeId);
+
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+        }
+
+        if (navigator.mediaDevices.enumerateDevices) {
+          const all = await navigator.mediaDevices.enumerateDevices();
+          const cams = all.filter((d) => d.kind === 'videoinput');
+          setVideoDevices(cams);
+        }
+
+        setCameraMode('webcam');
+        return true;
+      } catch {
+        // Fallback without exact deviceId if a sensor rejects constraints
+        if (deviceId) {
+          return startCameraStream(undefined);
+        }
+        showNotice('Kein Kamerazugriff erteilt — Studio-Simulation mit gedruckter A3-Klaviatur aktiv.');
+        setCameraMode('studio');
+        return false;
+      }
+    },
+    [showNotice]
+  );
 
   // Toggle live webcam
   const handleToggleCamera = async () => {
     if (cameraMode === 'webcam') {
       camStreamRef.current?.getTracks().forEach((t) => t.stop());
       camStreamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
       setCameraMode('studio');
       return;
     }
 
-    try {
-      if (!navigator.mediaDevices?.getUserMedia) {
-        showNotice('Kamera-API im Browser nicht verfügbar — Studio-Simulation bleibt aktiv.');
-        return;
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: { ideal: 'environment' },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
-          frameRate: { ideal: 60 },
-        },
-        audio: false,
-      });
-      camStreamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-        await videoRef.current.play();
-      }
-      setCameraMode('webcam');
+    const ok = await startCameraStream(selectedCameraId || undefined);
+    if (ok) {
       showNotice('Kamera aktiv · Ziehe die 4 Eckpunkte auf deine ausgedruckten ArUco-Marker.');
-    } catch {
-      showNotice('Kein Kamerazugriff erteilt — Studio-Simulation mit gedruckter A3-Klaviatur aktiv.');
-      setCameraMode('studio');
+    }
+  };
+
+  // Switch camera lens & immediately reload the live camera stream
+  const handleSelectCameraDevice = async (deviceId: string) => {
+    setSelectedCameraId(deviceId);
+    if (cameraMode === 'webcam') {
+      const ok = await startCameraStream(deviceId);
+      if (ok) {
+        const label = videoDevices.find((d) => d.deviceId === deviceId)?.label || 'Linse';
+        showNotice(`Kamerabild neu geladen (${label}).`);
+      }
     }
   };
 
@@ -928,6 +1042,21 @@ export default function App() {
               {cameraMode === 'webcam' ? 'Kamera' : 'Webcam'}
             </button>
 
+            {cameraMode === 'webcam' && videoDevices.length > 1 && (
+              <select
+                aria-label="Kameralinse wählen"
+                value={selectedCameraId}
+                onChange={(e) => void handleSelectCameraDevice(e.target.value)}
+                className="h-8 max-w-[140px] rounded-lg border border-sky-400/35 bg-white/[0.05] px-2 text-xs text-sky-100 focus:border-sky-400 focus:outline-none truncate"
+              >
+                {videoDevices.map((dev, idx) => (
+                  <option key={dev.deviceId} value={dev.deviceId} className="bg-[#0B0F1A] text-slate-100">
+                    {dev.label || `Linse ${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+            )}
+
             <button
               type="button"
               onClick={() => setUltraWideZoom((v) => !v)}
@@ -1071,7 +1200,7 @@ export default function App() {
             activeNotes={activeNotes}
             fingertips={fingertips}
             showOverlay={true}
-            onCornersChange={setQuadCorners}
+            onCornersChange={handleQuadCornersChange}
             onPointerNoteOn={handlePointerNoteOn}
             onPointerNoteOff={handlePointerNoteOff}
             onFpsSample={setFps}

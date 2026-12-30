@@ -117,8 +117,29 @@ class AcousticTapMonitor {
     var latestPeak: Float = 0f
         private set
 
+    @Volatile
+    private var heldTapStrength: Float = 0f
+
+    @Volatile
+    private var heldTapTimestampMs: Long = 0L
+
+    @Volatile
+    private var suppressUntilMs: Long = 0L
+
     private var record: AudioRecord? = null
     private var job: Job? = null
+
+    /** Returns the strongest percussive desk-tap transient heard in the last [windowMs] ms. */
+    fun recentTapStrength(nowMs: Long, windowMs: Long = 80L): Float {
+        return if (nowMs - heldTapTimestampMs <= windowMs) heldTapStrength else 0f
+    }
+
+    /** Consumes the current acoustic tap once a note has been triggered to prevent multi-frame retriggers. */
+    fun consumeTap() {
+        heldTapStrength = 0f
+        heldTapTimestampMs = 0L
+        suppressUntilMs = System.currentTimeMillis() + 55L
+    }
 
     @SuppressLint("MissingPermission")
     fun start(scope: CoroutineScope) {
@@ -128,28 +149,78 @@ class AcousticTapMonitor {
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
-        )
-        val audioRecord = AudioRecord(
+        ).coerceAtLeast(2048)
+
+        // Try VOICE_RECOGNITION (low AGC) first, then standard MIC, then UNPROCESSED
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
             MediaRecorder.AudioSource.UNPROCESSED,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf.coerceAtLeast(2048),
         )
+        var created: AudioRecord? = null
+        for (src in sources) {
+            val candidate = runCatching {
+                AudioRecord(
+                    src,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBuf,
+                )
+            }.getOrNull()
+            if (candidate != null && candidate.state == AudioRecord.STATE_INITIALIZED) {
+                created = candidate
+                break
+            } else {
+                candidate?.release()
+            }
+        }
+        val audioRecord = created ?: return
         record = audioRecord
-        audioRecord.startRecording()
+
+        try {
+            audioRecord.startRecording()
+        } catch (_: Exception) {
+            stop()
+            return
+        }
 
         job = scope.launch(Dispatchers.IO) {
-            val buffer = ShortArray(512)
+            val buffer = ShortArray(256) // ~5.8ms crisp transient window
+            var noiseFloor = 0.015f
+            var prevSample = 0f
             while (isActive) {
                 val read = audioRecord.read(buffer, 0, buffer.size)
                 if (read > 0) {
-                    var peak = 0
+                    var peak = 0f
+                    var highFreqEnergy = 0f
                     for (i in 0 until read) {
-                        val v = abs(buffer[i].toInt())
-                        if (v > peak) peak = v
+                        val s = buffer[i] / 32768f
+                        val absS = abs(s)
+                        if (absS > peak) peak = absS
+                        // 1st-order high-pass difference accentuates crisp percussive finger taps over warm piano tones
+                        val diff = abs(s - prevSample)
+                        if (diff > highFreqEnergy) highFreqEnergy = diff
+                        prevSample = s
                     }
-                    latestPeak = (peak / 32768f).coerceIn(0f, 1f)
+
+                    val transientScore = (peak * 0.55f + highFreqEnergy * 0.45f).coerceIn(0f, 1f)
+                    latestPeak = transientScore
+
+                    // Detect sharp onset above adaptive room/speaker noise floor
+                    val nowMs = System.currentTimeMillis()
+                    val isSharpTap = transientScore > (noiseFloor * 2.4f + 0.025f)
+                    if (isSharpTap && nowMs >= suppressUntilMs) {
+                        val normalizedTap = ((transientScore - noiseFloor) * 2.2f).coerceIn(0f, 1f)
+                        if (normalizedTap > heldTapStrength || nowMs - heldTapTimestampMs > 65L) {
+                            heldTapStrength = normalizedTap
+                            heldTapTimestampMs = nowMs
+                        }
+                    }
+
+                    // Slowly adapt noise floor (fast decay, slow rise so sudden taps stand out)
+                    val alpha = if (transientScore < noiseFloor) 0.12f else 0.018f
+                    noiseFloor = (noiseFloor * (1f - alpha) + transientScore * alpha).coerceIn(0.008f, 0.35f)
                 }
             }
         }
@@ -164,5 +235,7 @@ class AcousticTapMonitor {
         }
         record = null
         latestPeak = 0f
+        heldTapStrength = 0f
+        heldTapTimestampMs = 0L
     }
 }

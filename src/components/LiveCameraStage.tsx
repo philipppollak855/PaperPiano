@@ -466,15 +466,21 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
     const norm = getNormalizedCoords(e);
     const rect = e.currentTarget.getBoundingClientRect();
 
-    // Check 4 draggable calibration handles when unlocked
+    // Check 4 draggable calibration handles when unlocked (generous 44px touch radius, picks closest)
     if (!isLocked) {
-      const hitIdx = quadCorners.findIndex((corner) => {
+      let bestIdx = -1;
+      let bestDistSq = 44 * 44;
+      quadCorners.forEach((corner, idx) => {
         const dx = (corner.x - norm.x) * rect.width;
         const dy = (corner.y - norm.y) * rect.height;
-        return dx * dx + dy * dy <= 24 * 24;
+        const distSq = dx * dx + dy * dy;
+        if (distSq <= bestDistSq) {
+          bestDistSq = distSq;
+          bestIdx = idx;
+        }
       });
-      if (hitIdx !== -1) {
-        dragCornerRef.current = hitIdx;
+      if (bestIdx !== -1) {
+        dragCornerRef.current = bestIdx;
         return;
       }
     }

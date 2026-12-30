@@ -14,19 +14,22 @@ data class FingertipPoint(
     val xNorm: Float,
     val yNorm: Float,
     val zDepth: Float,
+    val knuckleDip: Float = 0f, // Relative downward flex of fingertip vs PIP/MCP joint
+    val shadowContact: Float = 0f, // 0..1 visual shadow-convergence score measured on paper
     val timestampMs: Long,
 )
 
 /**
  * Modul C: MediaPipe HandLandmarker (tasks-vision:1.5.0)
  * - LIVE_STREAM-Modus (numHands = 2) mit GPU-Delegate und automatischem CPU-Fallback
- * - Extrahiert die 10 Fingerspitzen (Landmarks 4, 8, 12, 16, 20)
+ * - Extrahiert die 10 Fingerspitzen (4, 8, 12, 16, 20) inkl. relativer Gelenk-Absenkung
  */
 class HandTracker(
     context: Context,
     private val onFingertips: (List<FingertipPoint>) -> Unit,
 ) {
     private val tipIndices = intArrayOf(4, 8, 12, 16, 20)
+    private val jointIndices = intArrayOf(2, 6, 10, 14, 18) // Thumb MCP + PIP joints
     private var landmarker: HandLandmarker? = null
 
     init {
@@ -45,8 +48,8 @@ class HandTracker(
                 .setBaseOptions(baseOptions)
                 .setRunningMode(RunningMode.LIVE_STREAM)
                 .setNumHands(2)
-                .setMinHandDetectionConfidence(0.45f)
-                .setMinTrackingConfidence(0.45f)
+                .setMinHandDetectionConfidence(0.50f)
+                .setMinTrackingConfidence(0.50f)
                 .setResultListener { result, _ -> handleResult(result) }
                 .build()
 
@@ -66,14 +69,19 @@ class HandTracker(
         val ts = result.timestampMs()
         result.landmarks().forEachIndexed { handIdx, handLandmarks ->
             tipIndices.forEachIndexed { localIdx, landmarkIndex ->
-                if (landmarkIndex < handLandmarks.size) {
-                    val lm = handLandmarks[landmarkIndex]
+                val jointIndex = jointIndices[localIdx]
+                if (landmarkIndex < handLandmarks.size && jointIndex < handLandmarks.size) {
+                    val tip = handLandmarks[landmarkIndex]
+                    val joint = handLandmarks[jointIndex]
+                    // Positive knuckleDip when fingertip moves downward/closer to paper relative to its joint
+                    val dip = (tip.y() - joint.y()) * 0.75f + (tip.z() - joint.z()) * 1.25f
                     tips.add(
                         FingertipPoint(
                             fingerId = handIdx * 5 + localIdx,
-                            xNorm = lm.x(),
-                            yNorm = lm.y(),
-                            zDepth = lm.z(),
+                            xNorm = tip.x(),
+                            yNorm = tip.y(),
+                            zDepth = tip.z(),
+                            knuckleDip = dip,
                             timestampMs = ts,
                         )
                     )

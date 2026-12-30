@@ -208,12 +208,20 @@ class PartnerStreamClient {
         )
     }
 
+    fun sendAllNotesOff() {
+        if (!isConnected) return
+        sendQueue.trySend(
+            """{"type":"allNotesOff","senderId":"$senderId","timestampMs":${System.currentTimeMillis()}}"""
+        )
+    }
+
     fun sendSustain(enabled: Boolean) {
         if (!isConnected) return
         sendQueue.trySend("""{"type":"sustain","enabled":$enabled,"senderId":"$senderId"}""")
     }
 
     fun disconnect() {
+        sendAllNotesOff()
         linkState = PartnerLinkState.IDLE
         pairingCode = ""
         sessionJob?.cancel()
