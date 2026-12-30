@@ -100,6 +100,9 @@ class MainActivity : ComponentActivity() {
     private var pendingInstallUpdate: AvailableUpdate? = null
     private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
     private var partnerCode by mutableStateOf("")
+    private var guideLeftNotes by mutableStateOf<Set<Int>>(emptySet())
+    private var guideRightNotes by mutableStateOf<Set<Int>>(emptySet())
+    private var guideWaitingNotes by mutableStateOf<Set<Int>>(emptySet())
 
     @Volatile
     private var activeMirrorX: Boolean = false
@@ -550,6 +553,9 @@ class MainActivity : ComponentActivity() {
                 activeNotesLabel = activeLabel,
                 keys = keyboardMapper.keys,
                 activeMidiNotes = activeMidiNotes,
+                guideLeftNotes = guideLeftNotes,
+                guideRightNotes = guideRightNotes,
+                guideWaitingNotes = guideWaitingNotes,
                 quadCorners = quadCorners,
                 cameraAspectRatio = cameraAspectRatio,
                 mirrorX = mirrorX,
@@ -605,6 +611,9 @@ class MainActivity : ComponentActivity() {
                         partnerStream.disconnect()
                         partnerLinkState = PartnerLinkState.IDLE
                         partnerCode = ""
+                        guideLeftNotes = emptySet()
+                        guideRightNotes = emptySet()
+                        guideWaitingNotes = emptySet()
                     }
                 },
             ) {
@@ -1143,6 +1152,20 @@ class MainActivity : ComponentActivity() {
                         cameraPipeline.setFocusAndExposureLock(false)
                         clearSavedCorners()
                         pendingRemoteSnapshot = true
+                    }
+                    "setGuideNotes" -> {
+                        fun parseIntSet(key: String): Set<Int> {
+                            val arr = obj.optJSONArray(key) ?: return emptySet()
+                            val out = HashSet<Int>(arr.length())
+                            for (i in 0 until arr.length()) {
+                                val v = arr.optInt(i, -1)
+                                if (v in 36..96) out.add(v)
+                            }
+                            return out
+                        }
+                        guideLeftNotes = parseIntSet("left")
+                        guideRightNotes = parseIntSet("right")
+                        guideWaitingNotes = parseIntSet("waiting")
                     }
                 }
             }

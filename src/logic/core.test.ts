@@ -39,6 +39,12 @@ import {
   parseRelayEnvelope,
   sanitizePairingCode,
 } from './partnerRelay';
+import {
+  BUILTIN_MIDI_SONGS,
+  encodeMidiFile,
+  evaluateLearningStep,
+  parseMidiFile,
+} from './midiParser';
 
 test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and handles handshake envelopes', () => {
   const code = generatePairingCode();
@@ -383,3 +389,69 @@ test('buildZipArchive produces valid PKZIP signature and CRC32 matches IEEE stan
   assert.equal(view.getUint32(zip.length - 22, true), 0x06054b50); // PK\x05\x06
   assert.equal(view.getUint16(zip.length - 12, true), 2); // 2 entries
 });
+
+test('encodeMidiFile & parseMidiFile round-trip valid SMF Format 0 binary and built-in songs fit 61 keys', () => {
+  const sampleNotes = [
+    { id: 1, midi: 48, startMs: 0, durationMs: 500, velocity: 0.72, hand: 'left' as const },
+    { id: 2, midi: 60, startMs: 0, durationMs: 500, velocity: 0.85, hand: 'right' as const },
+    { id: 3, midi: 64, startMs: 500, durationMs: 400, velocity: 0.8, hand: 'right' as const },
+    { id: 4, midi: 67, startMs: 1000, durationMs: 600, velocity: 0.9, hand: 'right' as const },
+  ];
+
+  const encoded = encodeMidiFile(sampleNotes, 'Test Aufnahme', 120);
+  // Check MThd & MTrk signatures
+  assert.equal(String.fromCharCode(...encoded.slice(0, 4)), 'MThd');
+  assert.equal(String.fromCharCode(...encoded.slice(14, 18)), 'MTrk');
+
+  const decoded = parseMidiFile(encoded.buffer, 'Fallback.mid');
+  assert.equal(decoded.title, 'Test Aufnahme');
+  assert.equal(decoded.bpm, 120);
+  assert.equal(decoded.notes.length, 4);
+  assert.deepEqual(
+    decoded.notes.map((n) => n.midi),
+    [48, 60, 64, 67]
+  );
+  // Relative spacing between note 1 (0ms) and note 4 (1000ms) is preserved accurately
+  assert.ok(Math.abs((decoded.notes[3].startMs - decoded.notes[0].startMs) - 1000) <= 15);
+  assert.equal(decoded.notes[0].hand, 'left');
+  assert.equal(decoded.notes[1].hand, 'right');
+
+  // Invalid buffers throw cleanly
+  assert.throws(() => parseMidiFile(new ArrayBuffer(8)), /Ungültige MIDI-Datei/);
+
+  // All 5 built-in songs construct valid 61-key notes
+  assert.equal(BUILTIN_MIDI_SONGS.length, 5);
+  for (const spec of BUILTIN_MIDI_SONGS) {
+    const song = spec.build();
+    assert.ok(song.notes.length >= 20, `${spec.id} should have >= 20 notes`);
+    assert.ok(song.durationMs > 2000);
+    for (const n of song.notes) {
+      assert.ok(n.midi >= MIDI_MIN && n.midi <= MIDI_MAX, `${spec.id} note ${n.midi} out of 61-key range`);
+    }
+  }
+});
+
+test('evaluateLearningStep identifies waiting keys, upcoming light-up glow, and accompaniment hand', () => {
+  const notes = [
+    { id: 1, midi: 48, startMs: 1000, durationMs: 500, velocity: 0.7, hand: 'left' as const },
+    { id: 2, midi: 64, startMs: 1000, durationMs: 500, velocity: 0.85, hand: 'right' as const },
+    { id: 3, midi: 67, startMs: 1500, durationMs: 400, velocity: 0.85, hand: 'right' as const },
+  ];
+
+  // Practicing right hand at playhead 1000ms: right-hand E4 waits, G4 glows upcoming, left-hand C3 auto-plays
+  const rightOnly = evaluateLearningStep(notes, 1000, 'right', new Set());
+  assert.deepEqual(rightOnly.waitingNotes.map((n) => n.midi), [64]);
+  assert.deepEqual(rightOnly.upcomingNotes.map((n) => n.midi), [67]);
+  assert.deepEqual(rightOnly.autoPlayNotes.map((n) => n.midi), [48]);
+
+  // Once E4 (id 2) is played/completed, no waiting notes remain at 1000ms
+  const afterHit = evaluateLearningStep(notes, 1000, 'right', new Set([2]));
+  assert.equal(afterHit.waitingNotes.length, 0);
+  assert.deepEqual(afterHit.upcomingNotes.map((n) => n.midi), [67]);
+
+  // Practicing both hands requires both C3 and E4 at 1000ms with no accompaniment auto-play
+  const bothHands = evaluateLearningStep(notes, 1000, 'both', new Set());
+  assert.deepEqual(bothHands.waitingNotes.map((n) => n.midi), [48, 64]);
+  assert.equal(bothHands.autoPlayNotes.length, 0);
+});
+

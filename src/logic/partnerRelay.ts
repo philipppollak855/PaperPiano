@@ -71,7 +71,8 @@ export type RemoteCalibCommand =
     }
   | { action: 'captureRef' }
   | { action: 'startPaperCalib' }
-  | { action: 'resetCalib' };
+  | { action: 'resetCalib' }
+  | { action: 'setGuideNotes'; left: number[]; right: number[]; waiting: number[] };
 
 export type IncomingRelayPacket =
   | { kind: 'handshake'; payload: RelayHandshakePayload }

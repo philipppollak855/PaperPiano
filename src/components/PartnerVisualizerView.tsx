@@ -1,14 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Circle,
   Crosshair,
+  Download,
   ExternalLink,
   FolderOpen,
+  GraduationCap,
+  Lightbulb,
   Maximize2,
   Minimize2,
+  Music,
   Pause,
   Play,
+  Repeat,
+  Rewind,
   RotateCcw,
   Sparkles,
+  Square,
   Volume2,
   VolumeX,
   Wifi,
@@ -17,17 +25,34 @@ import {
 } from 'lucide-react';
 import type { InstrumentPreset } from '../audio/WebSoundFontEngine';
 import {
+  deleteStoredMidi,
+  formatDurationMs,
+  listStoredMidis,
+  loadStoredMidi,
+  saveMidiToLibrary,
+  type StoredMidiMeta,
+} from '../audio/midiStorage';
+import {
   BLACK_KEYS_61,
   WHITE_KEYS_61,
   formatActiveNotes,
   midiToNoteName,
 } from '../logic/keyboardGeometry';
 import {
+  BUILTIN_MIDI_SONGS,
+  encodeMidiFile,
+  evaluateLearningStep,
+  parseMidiFile,
+  type BuiltinSongSpec,
+  type ParsedMidiSong,
+  type PracticeHandFilter,
+} from '../logic/midiParser';
+import {
   VISUALIZER_THEMES,
-  buildConcertDemoScore,
   computeFallingNoteRectY,
   type LiveRibbonNote,
   type PartnerMessage,
+  type ScheduledNoteEvent,
   type VisualizerThemeId,
 } from '../logic/partnerVisualizer';
 import {
@@ -39,6 +64,7 @@ import {
   type RemoteCalibState,
 } from '../logic/partnerRelay';
 import { RemoteCalibrationModal } from './RemoteCalibrationModal';
+import { MidiLibraryModal } from './MidiLibraryModal';
 
 export interface PartnerVisualizerViewProps {
   presets: InstrumentPreset[];
@@ -62,6 +88,7 @@ export interface PartnerVisualizerViewProps {
 }
 
 type VisualizerMode = 'falling' | 'live';
+type SongPlaybackMode = 'playback' | 'playalong' | 'wait';
 
 const LOOKAHEAD_MS = 2700;
 const RIBBON_SPEED_PX_PER_MS = 0.25;
@@ -369,9 +396,39 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   onSetRemoteSustain,
   incomingChannelRef,
 }) => {
-  const demoScore = useMemo(() => buildConcertDemoScore(), []);
+  const initialSong = useMemo(() => BUILTIN_MIDI_SONGS[0].build(), []);
+
+  const [activeSongId, setActiveSongId] = useState<string>(BUILTIN_MIDI_SONGS[0].id);
+  const [activeSong, setActiveSong] = useState<ParsedMidiSong>(initialSong);
+  const [storedMidis, setStoredMidis] = useState<StoredMidiMeta[]>([]);
+  const [midiLibraryOpen, setMidiLibraryOpen] = useState<boolean>(false);
+  const [midiError, setMidiError] = useState<string | null>(null);
 
   const [mode, setMode] = useState<VisualizerMode>('falling');
+  const [playbackMode, setPlaybackMode] = useState<SongPlaybackMode>('playback');
+  const [autoStopEnabled, setAutoStopEnabled] = useState<boolean>(false);
+  const [lightKeysEnabled, setLightKeysEnabled] = useState<boolean>(true);
+  const [guideAudioEnabled, setGuideAudioEnabled] = useState<boolean>(true);
+  const [practiceHand, setPracticeHand] = useState<PracticeHandFilter>('both');
+  const [tempoScale, setTempoScale] = useState<number>(1.0);
+  const [loopA, setLoopA] = useState<number | null>(null);
+  const [loopB, setLoopB] = useState<number | null>(null);
+  const [scrubberMs, setScrubberMs] = useState<number>(INITIAL_SHOWCASE_MS);
+  const [waitingLabel, setWaitingLabel] = useState<string>('');
+  const [learnHits, setLearnHits] = useState<number>(0);
+  const [learnStreak, setLearnStreak] = useState<number>(0);
+
+  // Recording studio state
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [recordingElapsedMs, setRecordingElapsedMs] = useState<number>(0);
+  const [recordingNoteCount, setRecordingNoteCount] = useState<number>(0);
+  const [recentRecordingBanner, setRecentRecordingBanner] = useState<{
+    id: string;
+    title: string;
+    noteCount: number;
+    durationMs: number;
+  } | null>(null);
+
   const [themeId, setThemeId] = useState<VisualizerThemeId>('sapphire-gold');
   const [demoPlaying, setDemoPlaying] = useState<boolean>(false);
   const [cinemaMode, setCinemaMode] = useState<boolean>(false);
@@ -399,9 +456,27 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   );
   const sizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 640 });
 
-  // Playback & fluid FX refs (zero React re-renders during 60 FPS animation)
+  // Playback, learning & fluid FX refs (zero React re-renders during 60 FPS animation)
+  const activeSongRef = useRef<ParsedMidiSong>(activeSong);
+  activeSongRef.current = activeSong;
   const modeRef = useRef<VisualizerMode>(mode);
   modeRef.current = mode;
+  const playbackModeRef = useRef<SongPlaybackMode>(playbackMode);
+  playbackModeRef.current = playbackMode;
+  const autoStopRef = useRef<boolean>(autoStopEnabled);
+  autoStopRef.current = autoStopEnabled;
+  const lightKeysRef = useRef<boolean>(lightKeysEnabled);
+  lightKeysRef.current = lightKeysEnabled;
+  const guideAudioRef = useRef<boolean>(guideAudioEnabled);
+  guideAudioRef.current = guideAudioEnabled;
+  const practiceHandRef = useRef<PracticeHandFilter>(practiceHand);
+  practiceHandRef.current = practiceHand;
+  const tempoScaleRef = useRef<number>(tempoScale);
+  tempoScaleRef.current = tempoScale;
+  const loopARef = useRef<number | null>(loopA);
+  loopARef.current = loopA;
+  const loopBRef = useRef<number | null>(loopB);
+  loopBRef.current = loopB;
   const themeRef = useRef<VisualizerThemeId>(themeId);
   themeRef.current = themeId;
   const demoPlayingRef = useRef<boolean>(demoPlaying);
@@ -414,6 +489,10 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const playheadMsRef = useRef<number>(INITIAL_SHOWCASE_MS);
   const lastFrameTimeRef = useRef<number>(0);
   const activeDemoNoteIdsRef = useRef<Set<number>>(new Set());
+  const completedLearnNoteIdsRef = useRef<Set<number>>(new Set());
+  const waitingNoteIdsRef = useRef<ScheduledNoteEvent[]>([]);
+  const lastUiSyncRef = useRef<number>(0);
+  const lastGuideSyncSigRef = useRef<string>('');
   const liveHeldNotesRef = useRef<Map<number, LiveRibbonNote>>(new Map());
   const liveRibbonsRef = useRef<LiveRibbonNote[]>([]);
   const nextRibbonIdRef = useRef<number>(1);
@@ -425,6 +504,32 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const relayRef = useRef<PartnerWssRelayClient | null>(null);
   const lastActiveSummaryRef = useRef<string>('');
   const emitTickRef = useRef<number>(0);
+
+  // Recording buffers
+  const isRecordingRef = useRef<boolean>(false);
+  const recStartPerfRef = useRef<number>(0);
+  const recHeldRef = useRef<Map<number, { startMs: number; velocity: number }>>(new Map());
+  const recNotesRef = useRef<ScheduledNoteEvent[]>([]);
+
+  // Load persisted MIDI library & recordings on mount
+  useEffect(() => {
+    let cancelled = false;
+    void listStoredMidis().then((items) => {
+      if (!cancelled) setStoredMidis(items);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Recording elapsed timer
+  useEffect(() => {
+    if (!isRecording) return;
+    const id = window.setInterval(() => {
+      setRecordingElapsedMs(Math.max(0, performance.now() - recStartPerfRef.current));
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isRecording]);
 
   const emitKeyBurst = useCallback(
     (midi: number, velocity: number, hand: 'left' | 'right', isSustainedTick = false) => {
@@ -545,16 +650,54 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       ctx.restore();
 
       const activeKeyHands = new Map<number, 'left' | 'right'>();
+      const upcomingGuideHands = new Map<number, { hand: 'left' | 'right'; proximity: number }>();
+      const waitingGuideHands = new Map<number, 'left' | 'right'>();
 
-      // 3A. Falling Notes (Frosted-glass concert bars — pure art, zero clutter)
+      // 3A. Falling Notes (Playback, Playalong & Interactive Leuchttasten Learning Mode)
       if (modeRef.current === 'falling') {
+        const song = activeSongRef.current;
         const playhead = playheadMsRef.current;
-        const loopDur = demoScore.loopDurationMs;
-        const currentlyStrikingIds = new Set<number>();
+        const pMode = playbackModeRef.current;
+        const handFilter = practiceHandRef.current;
+        const showLights = lightKeysRef.current;
+        const loopDur = song.durationMs;
+        const currentlyAudibleIds = new Set<number>();
 
-        const offsets = [0, loopDur];
+        const autoStopActive = autoStopRef.current;
+
+        // Evaluate waiting & upcoming Leuchttasten guides
+        if (showLights || autoStopActive) {
+          const stepState = evaluateLearningStep(
+            song.notes,
+            playhead,
+            pMode === 'playback' ? 'both' : handFilter,
+            completedLearnNoteIdsRef.current,
+            autoStopActive ? 68 : 40,
+            900
+          );
+          if (autoStopActive) {
+            waitingNoteIdsRef.current = stepState.waitingNotes;
+            for (const wn of stepState.waitingNotes) {
+              waitingGuideHands.set(wn.midi, wn.hand);
+            }
+          } else {
+            waitingNoteIdsRef.current = [];
+          }
+          for (const un of stepState.upcomingNotes) {
+            const prox = Math.max(0.15, Math.min(1, 1 - (un.startMs - playhead) / 900));
+            const prev = upcomingGuideHands.get(un.midi);
+            if (!prev || prox > prev.proximity) {
+              upcomingGuideHands.set(un.midi, { hand: un.hand, proximity: prox });
+            }
+          }
+        } else {
+          waitingNoteIdsRef.current = [];
+        }
+
+        const offsets =
+          pMode === 'playback' && !autoStopActive && loopARef.current === null ? [0, loopDur] : [0];
         for (const offset of offsets) {
-          for (const note of demoScore.notes) {
+          for (const note of song.notes) {
             const adjStart = note.startMs + offset;
             const proj = computeFallingNoteRectY(
               adjStart,
@@ -568,6 +711,13 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             const rect = byMidi.get(note.midi);
             if (!rect) continue;
 
+            const isPracticedHand =
+              pMode === 'playback' || handFilter === 'both' || note.hand === handFilter;
+            const isWaitingThis =
+              offset === 0 &&
+              autoStopActive &&
+              waitingNoteIdsRef.current.some((w) => w.id === note.id);
+
             const primary = note.hand === 'left' ? theme.leftPrimary : theme.rightPrimary;
             const edge = note.hand === 'left' ? theme.leftEdge : theme.rightEdge;
             const inset = rect.isBlack ? 1.5 : 3;
@@ -576,16 +726,28 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             const bh = Math.max(8, proj.yBottom - proj.yTop);
 
             if (proj.isStriking) {
-              activeKeyHands.set(note.midi, note.hand);
-              if (offset === 0) {
-                currentlyStrikingIds.add(note.id);
+              const waitingBlocksThisSound = autoStopActive && isPracticedHand && !completedLearnNoteIdsRef.current.has(note.id);
+              const shouldAutoSound =
+                !waitingBlocksThisSound &&
+                (pMode === 'playback' ||
+                  !isPracticedHand ||
+                  (pMode === 'playalong' && guideAudioRef.current));
+
+              if (!waitingBlocksThisSound && (pMode === 'playback' || !isPracticedHand || completedLearnNoteIdsRef.current.has(note.id))) {
+                activeKeyHands.set(note.midi, note.hand);
+              }
+              if (offset === 0 && shouldAutoSound) {
+                currentlyAudibleIds.add(note.id);
               }
             }
 
             ctx.save();
-            // Sleek frosted translucent glass gradient
             const barGrad = ctx.createLinearGradient(bx, proj.yTop, bx, proj.yBottom);
-            if (proj.isStriking) {
+            if (isWaitingThis) {
+              barGrad.addColorStop(0, '#10B981');
+              barGrad.addColorStop(0.7, '#6EE7B7');
+              barGrad.addColorStop(1, '#FFFFFF');
+            } else if (proj.isStriking) {
               barGrad.addColorStop(0, primary);
               barGrad.addColorStop(0.75, edge);
               barGrad.addColorStop(1, '#FFFFFF');
@@ -594,32 +756,46 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
               barGrad.addColorStop(1, primary);
             }
 
-            ctx.globalAlpha = proj.isStriking ? 0.94 : 0.82;
+            ctx.globalAlpha = isWaitingThis
+              ? 0.98
+              : !isPracticedHand
+              ? 0.36
+              : proj.isStriking
+              ? 0.94
+              : 0.82;
             ctx.fillStyle = barGrad;
             drawRoundedBar(ctx, bx, proj.yTop, bw, bh, Math.min(5, bw * 0.35));
             ctx.fill();
 
-            // Crisp luminous glass rim highlight
-            ctx.globalAlpha = proj.isStriking ? 0.78 : 0.42;
-            ctx.strokeStyle = edge;
-            ctx.lineWidth = 1;
+            ctx.globalAlpha = isWaitingThis ? 0.95 : proj.isStriking ? 0.78 : 0.42;
+            ctx.strokeStyle = isWaitingThis ? '#A7F3D0' : edge;
+            ctx.lineWidth = isWaitingThis ? 1.8 : 1;
             drawRoundedBar(ctx, bx + 0.5, proj.yTop + 0.5, bw - 1, bh - 1, Math.min(5, bw * 0.35));
             ctx.stroke();
 
-            // Subtle inner glass specular bevel along left edge
             ctx.globalAlpha = proj.isStriking ? 0.35 : 0.16;
             ctx.fillStyle = '#FFFFFF';
             drawRoundedBar(ctx, bx + 1.5, proj.yTop + 2, Math.max(1.5, bw * 0.2), Math.max(2, bh - 4), 2);
             ctx.fill();
+
+            // Crisp note name label inside falling bar when Leuchttasten is active
+            if (showLights && bw >= 16 && bh >= 20 && isPracticedHand) {
+              ctx.globalAlpha = 0.95;
+              ctx.fillStyle = '#04070E';
+              ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(midiToNoteName(note.midi), bx + bw / 2, proj.yBottom - 10);
+            }
             ctx.restore();
           }
         }
 
-        // Synchronized PC Audio + Continuous Fluid Emission while demo runs
+        // Synchronized PC Audio + Continuous Fluid Emission while playing
         if (stepPhysics && demoPlayingRef.current) {
           emitTickRef.current += 1;
-          for (const id of currentlyStrikingIds) {
-            const ev = demoScore.notes.find((n) => n.id === id);
+          for (const id of currentlyAudibleIds) {
+            const ev = song.notes.find((n) => n.id === id);
             if (!ev) continue;
             if (!activeDemoNoteIdsRef.current.has(id)) {
               activeDemoNoteIdsRef.current.add(id);
@@ -632,8 +808,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             }
           }
           for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-            if (!currentlyStrikingIds.has(prevId)) {
-              const ev = demoScore.notes.find((n) => n.id === prevId);
+            if (!currentlyAudibleIds.has(prevId)) {
+              const ev = song.notes.find((n) => n.id === prevId);
               activeDemoNoteIdsRef.current.delete(prevId);
               if (ev) onStopNote(ev.midi);
             }
@@ -816,15 +992,26 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.fillRect(0, strikeY - feltH - 1, w, 1);
 
-      // 7. Photorealistic 61-Key Concert Grand Keybed
+      // 7. Photorealistic 61-Key Concert Grand Keybed + Leuchttasten Illumination
+      const showLights = lightKeysRef.current;
+      const pulse = 0.55 + 0.45 * Math.sin(nowMs * 0.0085);
+
       // Ivory white keys
       for (const wk of whiteRects) {
         const activeHand = activeKeyHands.get(wk.midi);
+        const waitingHand = waitingGuideHands.get(wk.midi);
+        const upcoming = upcomingGuideHands.get(wk.midi);
         const x = wk.x;
         const kw = wk.w;
 
         const keyGrad = ctx.createLinearGradient(x, strikeY + 1, x, h);
-        if (activeHand) {
+        if (waitingHand) {
+          // Intense emerald/mint Leuchttaste waiting for user press
+          keyGrad.addColorStop(0, '#FFFFFF');
+          keyGrad.addColorStop(0.18, '#6EE7B7');
+          keyGrad.addColorStop(0.72, '#10B981');
+          keyGrad.addColorStop(1, '#047857');
+        } else if (activeHand) {
           const primary = activeHand === 'left' ? theme.leftPrimary : theme.rightPrimary;
           const edge = activeHand === 'left' ? theme.leftEdge : theme.rightEdge;
           keyGrad.addColorStop(0, '#FFFFFF');
@@ -843,15 +1030,61 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         ctx.fillStyle = keyGrad;
         ctx.fillRect(x + 0.5, strikeY + 1, Math.max(2, kw - 1), kbHeight - 1);
 
+        // Soft pre-illumination Leuchttaste overlay for upcoming keys
+        if (showLights && !waitingHand && !activeHand && upcoming) {
+          const glowCol = upcoming.hand === 'left' ? 'rgba(59, 130, 246, ' : 'rgba(14, 165, 233, ';
+          ctx.fillStyle = `${glowCol}${(0.16 + upcoming.proximity * 0.34).toFixed(2)})`;
+          ctx.fillRect(x + 0.5, strikeY + 1, Math.max(2, kw - 1), kbHeight - 1);
+          // Crisp LED beacon bar along top of key
+          ctx.fillStyle = upcoming.hand === 'left' ? '#60A5FA' : '#38BDF8';
+          ctx.fillRect(x + 2, strikeY + 2, Math.max(2, kw - 4), 4);
+        }
+
+        // Pulsing outer ring for waiting Leuchttaste
+        if (waitingHand) {
+          ctx.save();
+          ctx.strokeStyle = `rgba(167, 243, 208, ${(0.55 + pulse * 0.45).toFixed(2)})`;
+          ctx.lineWidth = 2.5;
+          ctx.strokeRect(x + 1.5, strikeY + 2, Math.max(2, kw - 3), kbHeight - 3);
+          ctx.restore();
+        }
+
         // Ultra-crisp key seam
         ctx.fillStyle = '#0E121A';
         ctx.fillRect(x, strikeY + 1, 0.85, kbHeight);
+
+        // Crisp note name & L/R guide label on illuminated keys (or C-octaves when lightKeys on)
+        if (showLights && kw >= 16) {
+          const isLit = Boolean(waitingHand || activeHand || upcoming);
+          if (isLit || wk.midi % 12 === 0) {
+            ctx.save();
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            if (isLit) {
+              const handTag = waitingHand ?? activeHand ?? upcoming?.hand;
+              ctx.fillStyle = waitingHand ? '#022C22' : '#06101E';
+              ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillText(midiToNoteName(wk.midi), x + kw / 2, h - 18);
+              if (handTag) {
+                ctx.font = '700 9px ui-sans-serif, system-ui, sans-serif';
+                ctx.fillText(handTag === 'left' ? 'L' : 'R', x + kw / 2, h - 32);
+              }
+            } else {
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.55)';
+              ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+              ctx.fillText(midiToNoteName(wk.midi), x + kw / 2, h - 12);
+            }
+            ctx.restore();
+          }
+        }
       }
 
       // Glossy ebony black keys
       const blackHeight = Math.round(kbHeight * 0.62);
       for (const bk of blackRects) {
         const activeHand = activeKeyHands.get(bk.midi);
+        const waitingHand = waitingGuideHands.get(bk.midi);
+        const upcoming = upcomingGuideHands.get(bk.midi);
         const x = bk.x;
         const kw = bk.w;
 
@@ -861,12 +1094,22 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         ctx.fillRect(x + 2, strikeY + 1, kw, blackHeight + 4);
 
         const bkGrad = ctx.createLinearGradient(x, strikeY + 1, x, strikeY + 1 + blackHeight);
-        if (activeHand) {
+        if (waitingHand) {
+          bkGrad.addColorStop(0, '#FFFFFF');
+          bkGrad.addColorStop(0.25, '#34D399');
+          bkGrad.addColorStop(0.88, '#059669');
+          bkGrad.addColorStop(1, '#022C22');
+        } else if (activeHand) {
           const primary = activeHand === 'left' ? theme.leftPrimary : theme.rightPrimary;
           bkGrad.addColorStop(0, '#FFFFFF');
           bkGrad.addColorStop(0.24, primary);
           bkGrad.addColorStop(0.92, '#1E293B');
           bkGrad.addColorStop(1, '#0F172A');
+        } else if (showLights && upcoming) {
+          const col = upcoming.hand === 'left' ? '#3B82F6' : '#38BDF8';
+          bkGrad.addColorStop(0, col);
+          bkGrad.addColorStop(0.45, '#1E293B');
+          bkGrad.addColorStop(1, '#090C11');
         } else {
           bkGrad.addColorStop(0, '#0B0D12');
           bkGrad.addColorStop(0.08, '#171C26');
@@ -879,19 +1122,90 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         drawRoundedBar(ctx, x, strikeY + 1, kw, blackHeight, 2.5);
         ctx.fill();
 
+        if (waitingHand) {
+          ctx.strokeStyle = `rgba(167, 243, 208, ${(0.6 + pulse * 0.4).toFixed(2)})`;
+          ctx.lineWidth = 2;
+          drawRoundedBar(ctx, x + 0.5, strikeY + 1.5, kw - 1, blackHeight - 1, 2.5);
+          ctx.stroke();
+        }
+
         // Sculpted glossy top bevel face
-        ctx.fillStyle = activeHand ? 'rgba(255,255,255,0.34)' : 'rgba(255,255,255,0.09)';
+        ctx.fillStyle = waitingHand || activeHand ? 'rgba(255,255,255,0.34)' : 'rgba(255,255,255,0.09)';
         ctx.fillRect(x + 2, strikeY + 3, Math.max(2, kw - 4), blackHeight - 11);
 
         // Crisp front lip catchlight
         ctx.fillStyle = 'rgba(255,255,255,0.16)';
         ctx.fillRect(x + 2, strikeY + blackHeight - 7, Math.max(2, kw - 4), 1.5);
+
+        if (showLights && (waitingHand || activeHand || upcoming) && kw >= 11) {
+          ctx.fillStyle = waitingHand ? '#022C22' : '#F8FAFC';
+          ctx.font = '700 8px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(midiToNoteName(bk.midi).replace(/\d$/, ''), x + kw / 2, strikeY + blackHeight - 16);
+        }
         ctx.restore();
+      }
+
+      // 8. Floating Target Guide Pill above Waiting Leuchttasten
+      if (waitingGuideHands.size > 0) {
+        for (const [midi] of waitingGuideHands.entries()) {
+          const rect = byMidi.get(midi);
+          if (!rect) continue;
+          const cx = rect.x + rect.w / 2;
+          const label = midiToNoteName(midi);
+          ctx.save();
+          ctx.fillStyle = 'rgba(4, 47, 46, 0.92)';
+          drawRoundedBar(ctx, cx - 18, strikeY - 30, 36, 20, 6);
+          ctx.fill();
+          ctx.strokeStyle = '#34D399';
+          ctx.lineWidth = 1.2;
+          drawRoundedBar(ctx, cx - 18, strikeY - 30, 36, 20, 6);
+          ctx.stroke();
+          ctx.fillStyle = '#A7F3D0';
+          ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(label, cx, strikeY - 20);
+          ctx.restore();
+        }
+      }
+
+      // Sync Leuchttasten target keys to connected Android phone HUD (throttled / on change)
+      if (relayRef.current && showLights) {
+        const leftIds: number[] = [];
+        const rightIds: number[] = [];
+        const waitIds: number[] = [];
+        for (const [m, hnd] of waitingGuideHands.entries()) {
+          waitIds.push(m);
+          if (hnd === 'left') leftIds.push(m);
+          else rightIds.push(m);
+        }
+        for (const [m, info] of upcomingGuideHands.entries()) {
+          if (waitingGuideHands.has(m)) continue;
+          if (info.hand === 'left') leftIds.push(m);
+          else rightIds.push(m);
+        }
+        for (const [m, hnd] of activeKeyHands.entries()) {
+          if (waitingGuideHands.has(m) || upcomingGuideHands.has(m)) continue;
+          if (hnd === 'left') leftIds.push(m);
+          else rightIds.push(m);
+        }
+        const sig = `${leftIds.sort().join(',')}|${rightIds.sort().join(',')}|${waitIds.sort().join(',')}`;
+        if (sig !== lastGuideSyncSigRef.current) {
+          lastGuideSyncSigRef.current = sig;
+          relayRef.current.sendRemoteCommand({
+            action: 'setGuideNotes',
+            left: leftIds.slice(0, 8),
+            right: rightIds.slice(0, 8),
+            waiting: waitIds.slice(0, 8),
+          });
+        }
       }
 
       syncActiveSummary(activeKeyHands);
     },
-    [demoScore, emitKeyBurst, onPlayNote, onStopNote, syncActiveSummary]
+    [emitKeyBurst, onPlayNote, onStopNote, syncActiveSummary]
   );
 
   // Idle-pausing RAF loop
@@ -906,20 +1220,65 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       lastFrameTimeRef.current = nowMs;
 
       if (demoPlayingRef.current && modeRef.current === 'falling') {
-        const nextHead = playheadMsRef.current + dt;
-        if (nextHead >= demoScore.loopDurationMs) {
-          playheadMsRef.current = nextHead % demoScore.loopDurationMs;
-          for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-            const ev = demoScore.notes.find((n) => n.id === prevId);
-            if (ev) onStopNote(ev.midi);
+        const song = activeSongRef.current;
+        const pMode = playbackModeRef.current;
+        const autoStopActive = autoStopRef.current;
+        const isWaiting = autoStopActive && waitingNoteIdsRef.current.length > 0;
+
+        if (!isWaiting) {
+          const scaledDt = dt * tempoScaleRef.current;
+          const prevHead = playheadMsRef.current;
+          let nextHead = prevHead + scaledDt;
+
+          // When Auto-Stopp is enabled, snap cleanly onto the next unplayed target note so it pauses right at the strike line
+          if (autoStopActive) {
+            const handFilter = pMode === 'playback' ? 'both' : practiceHandRef.current;
+            for (const n of song.notes) {
+              if (completedLearnNoteIdsRef.current.has(n.id)) continue;
+              const isPracticed = handFilter === 'both' || n.hand === handFilter;
+              if (!isPracticed) continue;
+              if (n.startMs >= prevHead - 40 && n.startMs <= nextHead + 24) {
+                nextHead = Math.min(nextHead, n.startMs);
+                break;
+              }
+            }
           }
-          activeDemoNoteIdsRef.current.clear();
-        } else {
-          playheadMsRef.current = nextHead;
+
+          const lA = loopARef.current;
+          const lB = loopBRef.current;
+
+          if (lA !== null && lB !== null && lB > lA + 300 && nextHead >= lB) {
+            playheadMsRef.current = lA;
+            completedLearnNoteIdsRef.current.clear();
+            for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
+              const ev = song.notes.find((n) => n.id === prevId);
+              if (ev) onStopNote(ev.midi);
+            }
+            activeDemoNoteIdsRef.current.clear();
+          } else if (nextHead >= song.durationMs) {
+            playheadMsRef.current = 0;
+            completedLearnNoteIdsRef.current.clear();
+            for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
+              const ev = song.notes.find((n) => n.id === prevId);
+              if (ev) onStopNote(ev.midi);
+            }
+            activeDemoNoteIdsRef.current.clear();
+          } else {
+            playheadMsRef.current = nextHead;
+          }
         }
       }
 
       renderFrame(nowMs, true, dt);
+
+      // Throttled UI sync (scrubber + waiting note readout ~8 Hz)
+      if (nowMs - lastUiSyncRef.current > 120) {
+        lastUiSyncRef.current = nowMs;
+        setScrubberMs(Math.round(playheadMsRef.current));
+        const waitSet = new Set(waitingNoteIdsRef.current.map((n) => n.midi));
+        const nextWaitLabel = waitSet.size > 0 ? formatActiveNotes(waitSet) : '';
+        setWaitingLabel((prev) => (prev === nextWaitLabel ? prev : nextWaitLabel));
+      }
 
       const shouldContinue =
         (demoPlayingRef.current && modeRef.current === 'falling') ||
@@ -937,7 +1296,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     };
 
     rafIdRef.current = window.requestAnimationFrame(tick);
-  }, [demoScore, onStopNote, renderFrame]);
+  }, [onStopNote, renderFrame]);
 
   const releaseAllLiveNotes = useCallback(() => {
     const now = performance.now();
@@ -953,12 +1312,43 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     }
   }, [onStopNote]);
 
-  // Handle incoming MIDI events (from 5-digit WSS Relay, BroadcastChannel, or direct play)
+  // Handle incoming MIDI events (from 5-digit WSS Relay, BroadcastChannel, keyboard, or mouse)
   const handleExternalPartnerMessage = useCallback(
     (msg: PartnerMessage) => {
       const now = performance.now();
       if (msg.type === 'noteOn') {
         const hand: 'left' | 'right' = msg.midi < 60 ? 'left' : 'right';
+
+        // 1. Capture into active Recording buffer
+        if (isRecordingRef.current) {
+          const relMs = Math.max(0, Math.round(now - recStartPerfRef.current));
+          recHeldRef.current.set(msg.midi, { startMs: relMs, velocity: msg.velocity });
+        }
+
+        // 2. Match against waiting Leuchttasten notes whenever Auto-Stopp is active
+        if (modeRef.current === 'falling' && autoStopRef.current) {
+          let matchedAny = false;
+          for (const wn of waitingNoteIdsRef.current) {
+            if (wn.midi === msg.midi && !completedLearnNoteIdsRef.current.has(wn.id)) {
+              completedLearnNoteIdsRef.current.add(wn.id);
+              matchedAny = true;
+            }
+          }
+          if (matchedAny) {
+            waitingNoteIdsRef.current = waitingNoteIdsRef.current.filter(
+              (wn) => !completedLearnNoteIdsRef.current.has(wn.id)
+            );
+            setLearnHits((h) => h + 1);
+            setLearnStreak((s) => s + 1);
+            if (!demoPlayingRef.current) {
+              setDemoPlaying(true);
+              demoPlayingRef.current = true;
+            }
+          } else if (waitingNoteIdsRef.current.length > 0) {
+            setLearnStreak(0);
+          }
+        }
+
         const existing = liveHeldNotesRef.current.get(msg.midi);
         if (existing) existing.endMs = now;
         const ribbon: LiveRibbonNote = {
@@ -977,6 +1367,23 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         }
         ensureLoopRunning();
       } else if (msg.type === 'noteOff') {
+        if (isRecordingRef.current) {
+          const started = recHeldRef.current.get(msg.midi);
+          if (started) {
+            recHeldRef.current.delete(msg.midi);
+            const endMs = Math.max(started.startMs + 60, Math.round(now - recStartPerfRef.current));
+            recNotesRef.current.push({
+              id: recNotesRef.current.length + 1,
+              midi: msg.midi,
+              startMs: started.startMs,
+              durationMs: endMs - started.startMs,
+              velocity: started.velocity,
+              hand: msg.midi < 60 ? 'left' : 'right',
+            });
+            setRecordingNoteCount(recNotesRef.current.length);
+          }
+        }
+
         const existing = liveHeldNotesRef.current.get(msg.midi);
         if (existing) {
           existing.endMs = now;
@@ -1063,15 +1470,261 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
       }
+      const song = activeSongRef.current;
       for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-        const ev = demoScore.notes.find((n) => n.id === prevId);
+        const ev = song.notes.find((n) => n.id === prevId);
         if (ev) onStopNote(ev.midi);
       }
       activeDemoNoteIdsRef.current.clear();
       relayRef.current?.disconnect();
       relayRef.current = null;
     };
-  }, [demoScore, onStopNote]);
+  }, [onStopNote]);
+
+  const stopSongAudio = useCallback(() => {
+    const song = activeSongRef.current;
+    for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
+      const ev = song.notes.find((n) => n.id === prevId);
+      if (ev) onStopNote(ev.midi);
+    }
+    activeDemoNoteIdsRef.current.clear();
+  }, [onStopNote]);
+
+  const loadSongIntoStage = useCallback(
+    (songId: string, song: ParsedMidiSong, startInLearnMode: boolean) => {
+      stopSongAudio();
+      releaseAllLiveNotes();
+      completedLearnNoteIdsRef.current.clear();
+      waitingNoteIdsRef.current = [];
+      liveRibbonsRef.current = [];
+      stardustRef.current = [];
+      streaksRef.current = [];
+      mistsRef.current = [];
+      setActiveSongId(songId);
+      setActiveSong(song);
+      activeSongRef.current = song;
+      setLoopA(null);
+      setLoopB(null);
+      setLearnHits(0);
+      setLearnStreak(0);
+      setWaitingLabel('');
+      playheadMsRef.current = 0;
+      setScrubberMs(0);
+      setMode('falling');
+      modeRef.current = 'falling';
+      if (startInLearnMode) {
+        setPlaybackMode('wait');
+        playbackModeRef.current = 'wait';
+        setAutoStopEnabled(true);
+        autoStopRef.current = true;
+        setLightKeysEnabled(true);
+        lightKeysRef.current = true;
+      } else {
+        setPlaybackMode('playback');
+        playbackModeRef.current = 'playback';
+        setAutoStopEnabled(false);
+        autoStopRef.current = false;
+      }
+      setDemoPlaying(true);
+      demoPlayingRef.current = true;
+      lastFrameTimeRef.current = 0;
+      ensureLoopRunning();
+    },
+    [ensureLoopRunning, releaseAllLiveNotes, stopSongAudio]
+  );
+
+  const handleSelectBuiltinSong = useCallback(
+    (spec: BuiltinSongSpec, startInLearnMode: boolean) => {
+      loadSongIntoStage(spec.id, spec.build(), startInLearnMode);
+    },
+    [loadSongIntoStage]
+  );
+
+  const handleUploadMidiFiles = useCallback(
+    async (files: FileList) => {
+      setMidiError(null);
+      try {
+        let lastLoaded: { id: string; song: ParsedMidiSong } | null = null;
+        for (const file of Array.from(files)) {
+          const buffer = await file.arrayBuffer();
+          const parsed = parseMidiFile(buffer, file.name);
+          const id = `midi-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          await saveMidiToLibrary({
+            id,
+            title: parsed.title,
+            fileName: file.name,
+            source: 'upload',
+            durationMs: parsed.durationMs,
+            noteCount: parsed.notes.length,
+            bpm: parsed.bpm,
+            sizeBytes: buffer.byteLength,
+            savedAt: Date.now(),
+            notes: parsed.notes,
+            midiBuffer: buffer,
+          });
+          lastLoaded = { id, song: parsed };
+        }
+        const updated = await listStoredMidis();
+        setStoredMidis(updated);
+        if (lastLoaded) {
+          loadSongIntoStage(lastLoaded.id, lastLoaded.song, false);
+        }
+      } catch (err) {
+        setMidiError(
+          err instanceof Error ? err.message : 'MIDI-Datei konnte nicht eingelesen werden.'
+        );
+      }
+    },
+    [loadSongIntoStage]
+  );
+
+  const handleSelectStoredMidi = useCallback(
+    async (id: string, startInLearnMode: boolean) => {
+      const rec = await loadStoredMidi(id);
+      if (!rec) return;
+      loadSongIntoStage(
+        rec.id,
+        {
+          title: rec.title,
+          notes: rec.notes,
+          durationMs: rec.durationMs,
+          bpm: rec.bpm,
+          trackCount: 2,
+        },
+        startInLearnMode
+      );
+    },
+    [loadSongIntoStage]
+  );
+
+  const handleDownloadStoredMidi = useCallback(async (id: string) => {
+    const rec = await loadStoredMidi(id);
+    if (!rec) return;
+    const blob = new Blob([rec.midiBuffer], { type: 'audio/midi' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = rec.fileName.endsWith('.mid') ? rec.fileName : `${rec.fileName}.mid`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleDeleteStoredMidi = useCallback(async (id: string) => {
+    await deleteStoredMidi(id);
+    const updated = await listStoredMidis();
+    setStoredMidis(updated);
+  }, []);
+
+  // Real-time MIDI Recording (Start / Stop -> auto-save .mid in IndexedDB)
+  const handleToggleRecording = useCallback(async () => {
+    if (!isRecordingRef.current) {
+      recNotesRef.current = [];
+      recHeldRef.current.clear();
+      recStartPerfRef.current = performance.now();
+      isRecordingRef.current = true;
+      setIsRecording(true);
+      setRecordingElapsedMs(0);
+      setRecordingNoteCount(0);
+      setRecentRecordingBanner(null);
+      return;
+    }
+
+    // Stop recording & finalize still-held notes
+    isRecordingRef.current = false;
+    setIsRecording(false);
+    const endRelMs = Math.max(200, Math.round(performance.now() - recStartPerfRef.current));
+    for (const [midi, started] of recHeldRef.current.entries()) {
+      recNotesRef.current.push({
+        id: recNotesRef.current.length + 1,
+        midi,
+        startMs: started.startMs,
+        durationMs: Math.max(80, endRelMs - started.startMs),
+        velocity: started.velocity,
+        hand: midi < 60 ? 'left' : 'right',
+      });
+    }
+    recHeldRef.current.clear();
+
+    if (recNotesRef.current.length === 0) {
+      return;
+    }
+
+    // Normalize timestamps to clean 450ms lead-in
+    const sorted = [...recNotesRef.current].sort((a, b) => a.startMs - b.startMs || a.midi - b.midi);
+    const firstStart = sorted[0].startMs;
+    let maxEnd = 0;
+    const normalized: ScheduledNoteEvent[] = sorted.map((n, idx) => {
+      const startMs = Math.max(0, n.startMs - firstStart + 450);
+      if (startMs + n.durationMs > maxEnd) maxEnd = startMs + n.durationMs;
+      return { ...n, id: idx + 1, startMs };
+    });
+
+    const nowDate = new Date();
+    const stamp = nowDate.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    const title = `Aufnahme ${stamp}`;
+    const fileName = `PaperPiano-Aufnahme-${nowDate.getHours()}${String(nowDate.getMinutes()).padStart(2, '0')}.mid`;
+    const midiBytes = encodeMidiFile(normalized, title, 120);
+    const id = `rec-${Date.now()}`;
+    const durationMs = Math.max(1500, maxEnd + 800);
+
+    await saveMidiToLibrary({
+      id,
+      title,
+      fileName,
+      source: 'recording',
+      durationMs,
+      noteCount: normalized.length,
+      bpm: 120,
+      sizeBytes: midiBytes.byteLength,
+      savedAt: Date.now(),
+      notes: normalized,
+      midiBuffer: midiBytes.buffer,
+    });
+
+    const updated = await listStoredMidis();
+    setStoredMidis(updated);
+    setRecentRecordingBanner({
+      id,
+      title,
+      noteCount: normalized.length,
+      durationMs,
+    });
+  }, []);
+
+  const handleSeekSong = useCallback(
+    (nextMs: number) => {
+      stopSongAudio();
+      const clamped = Math.max(0, Math.min(activeSongRef.current.durationMs, nextMs));
+      playheadMsRef.current = clamped;
+      setScrubberMs(Math.round(clamped));
+      completedLearnNoteIdsRef.current.clear();
+      waitingNoteIdsRef.current = [];
+      for (const n of activeSongRef.current.notes) {
+        if (n.startMs < clamped - 80) {
+          completedLearnNoteIdsRef.current.add(n.id);
+        }
+      }
+      renderFrame(performance.now(), false);
+    },
+    [renderFrame, stopSongAudio]
+  );
+
+  const handleCycleAbLoop = useCallback(() => {
+    const pos = Math.round(playheadMsRef.current);
+    if (loopA === null) {
+      setLoopA(pos);
+      setLoopB(null);
+    } else if (loopB === null) {
+      if (pos > loopA + 400) {
+        setLoopB(pos);
+      } else {
+        setLoopB(Math.min(activeSongRef.current.durationMs, loopA + 4000));
+      }
+    } else {
+      setLoopA(null);
+      setLoopB(null);
+    }
+  }, [loopA, loopB]);
 
   const handleToggleDemo = () => {
     if (mode !== 'falling') {
@@ -1090,28 +1743,26 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           rafIdRef.current = 0;
           lastFrameTimeRef.current = 0;
         }
-        for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-          const ev = demoScore.notes.find((n) => n.id === prevId);
-          if (ev) onStopNote(ev.midi);
-        }
-        activeDemoNoteIdsRef.current.clear();
+        stopSongAudio();
       }
       return next;
     });
   };
 
   const handleRestartDemo = () => {
-    for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-      const ev = demoScore.notes.find((n) => n.id === prevId);
-      if (ev) onStopNote(ev.midi);
-    }
-    activeDemoNoteIdsRef.current.clear();
+    stopSongAudio();
     releaseAllLiveNotes();
+    completedLearnNoteIdsRef.current.clear();
+    waitingNoteIdsRef.current = [];
     liveRibbonsRef.current = [];
     stardustRef.current = [];
     streaksRef.current = [];
     mistsRef.current = [];
-    playheadMsRef.current = 0;
+    setLearnHits(0);
+    setLearnStreak(0);
+    setWaitingLabel('');
+    playheadMsRef.current = loopA ?? 0;
+    setScrubberMs(loopA ?? 0);
     setMode('falling');
     modeRef.current = 'falling';
     setDemoPlaying(true);
@@ -1199,17 +1850,21 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           if (peerLabel) setPairedPeerLabel(peerLabel);
           if (nextState === 'connected') {
             releaseAllLiveNotes();
-            setDemoPlaying(false);
-            demoPlayingRef.current = false;
-            setMode('live');
-            modeRef.current = 'live';
+            // Keep falling/learning mode if user is already practicing a song
+            if (playbackModeRef.current === 'playback' && !demoPlayingRef.current) {
+              setMode('live');
+              modeRef.current = 'live';
+            }
           }
         },
         onMidiMessage: (msg) => {
           setRelayMessageCount((c) => c + 1);
-          if (modeRef.current !== 'live') {
-            setDemoPlaying(false);
-            demoPlayingRef.current = false;
+          // Do NOT leave Falling/Lernhilfe mode while user is practicing with Leuchttasten!
+          if (
+            modeRef.current !== 'live' &&
+            playbackModeRef.current === 'playback' &&
+            !demoPlayingRef.current
+          ) {
             setMode('live');
             modeRef.current = 'live';
           }
@@ -1315,8 +1970,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           </button>
         </div>
 
-        {/* Transport Group */}
-        <div className="inline-flex items-center gap-1 shrink-0">
+        {/* Transport, MIDI Library & Recording Group */}
+        <div className="inline-flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={handleToggleDemo}
@@ -1332,17 +1987,53 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             ) : (
               <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
             )}
-            {demoPlaying ? 'Pause' : 'Konzert-Demo'}
+            {demoPlaying ? 'Pause' : playbackMode === 'wait' ? 'Üben starten' : 'Abspielen'}
           </button>
 
           <button
             type="button"
             onClick={handleRestartDemo}
             title="Von vorn starten"
-            aria-label="Konzert-Demo neu starten"
+            aria-label="Stück neu starten"
             className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.09] hover:text-white transition-colors"
           >
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setMidiError(null);
+              setMidiLibraryOpen(true);
+            }}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2.5 text-xs font-medium text-slate-100 hover:border-sky-400/50 hover:bg-white/[0.08] transition-colors whitespace-nowrap"
+          >
+            <Music className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
+            MIDI &amp; Songs ({storedMidis.length + BUILTIN_MIDI_SONGS.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleRecording()}
+            aria-pressed={isRecording}
+            title={isRecording ? 'Aufnahme beenden & als .mid speichern' : 'Eigenes Spiel als MIDI aufnehmen'}
+            className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-all whitespace-nowrap font-mono tabular-nums ${
+              isRecording
+                ? 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                : 'border-white/[0.09] bg-white/[0.04] text-slate-200 hover:border-rose-400/45 hover:text-rose-200'
+            }`}
+          >
+            {isRecording ? (
+              <>
+                <Square className="h-3 w-3 fill-rose-400 text-rose-400" aria-hidden="true" />
+                Stopp {formatDurationMs(recordingElapsedMs)} ({recordingNoteCount})
+              </>
+            ) : (
+              <>
+                <Circle className="h-3 w-3 fill-rose-500 text-rose-500" aria-hidden="true" />
+                Aufnehmen
+              </>
+            )}
           </button>
         </div>
 
@@ -1499,6 +2190,323 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           </span>
         </div>
       </section>
+
+      {/* Dedicated Leuchttasten, Lernhilfe & Playback Deck (visible in Falling Notes mode) */}
+      {!cinemaMode && mode === 'falling' && (
+        <section
+          aria-label="Lernhilfe, Leuchttasten und Playback-Steuerung"
+          className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] bg-[#070B14] px-3 sm:px-5 py-2 text-xs text-slate-200"
+        >
+          {/* Active Song Title */}
+          <button
+            type="button"
+            onClick={() => setMidiLibraryOpen(true)}
+            className="max-w-[190px] truncate text-left font-semibold text-white hover:text-sky-300 transition-colors shrink-0"
+            title={`Aktuelles Stück: ${activeSong.title} (klicken zum Wechseln)`}
+          >
+            {activeSong.title}
+          </button>
+
+          {/* Playback Option Selector: Playback | Mitspielen | Warten (Lernhilfe) */}
+          <div
+            className="inline-flex h-7 items-center rounded-md border border-white/[0.08] bg-white/[0.03] p-0.5 shrink-0"
+            role="group"
+            aria-label="Lern- und Playback-Modus"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setPlaybackMode('playback');
+                playbackModeRef.current = 'playback';
+                setAutoStopEnabled(false);
+                autoStopRef.current = false;
+                waitingNoteIdsRef.current = [];
+              }}
+              aria-pressed={playbackMode === 'playback'}
+              className={`h-6 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                playbackMode === 'playback'
+                  ? 'bg-sky-400/20 text-sky-100'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Playback
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPlaybackMode('playalong');
+                playbackModeRef.current = 'playalong';
+                setAutoStopEnabled(false);
+                autoStopRef.current = false;
+                waitingNoteIdsRef.current = [];
+              }}
+              aria-pressed={playbackMode === 'playalong'}
+              className={`h-6 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                playbackMode === 'playalong'
+                  ? 'bg-sky-400/20 text-sky-100'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              Mitspielen
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setPlaybackMode('wait');
+                playbackModeRef.current = 'wait';
+                setAutoStopEnabled(true);
+                autoStopRef.current = true;
+                setLightKeysEnabled(true);
+                lightKeysRef.current = true;
+              }}
+              aria-pressed={playbackMode === 'wait'}
+              className={`inline-flex h-6 items-center gap-1 rounded px-2 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                playbackMode === 'wait'
+                  ? 'bg-emerald-400/20 text-emerald-200'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <GraduationCap className="h-3 w-3" aria-hidden="true" />
+              Lernhilfe
+            </button>
+          </div>
+
+          {/* Optional Auto-Stopp Toggle (works in Playback, Mitspielen & Lernhilfe) */}
+          <button
+            type="button"
+            onClick={() => {
+              setAutoStopEnabled((prev) => {
+                const next = !prev;
+                autoStopRef.current = next;
+                if (!next) {
+                  waitingNoteIdsRef.current = [];
+                  setWaitingLabel('');
+                } else {
+                  setLightKeysEnabled(true);
+                  lightKeysRef.current = true;
+                }
+                renderFrame(performance.now(), false);
+                return next;
+              });
+            }}
+            aria-pressed={autoStopEnabled}
+            title="Stoppt automatisch vor jeder Zielnote, bis die richtige Taste gespielt wurde"
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+              autoStopEnabled
+                ? 'border-emerald-400/55 bg-emerald-400/20 text-emerald-200'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            Auto-Stopp {autoStopEnabled ? 'An' : 'Aus'}
+          </button>
+
+          {/* Leuchttasten Toggle */}
+          <button
+            type="button"
+            onClick={() => {
+              setLightKeysEnabled((v) => {
+                const next = !v;
+                lightKeysRef.current = next;
+                renderFrame(performance.now(), false);
+                return next;
+              });
+            }}
+            aria-pressed={lightKeysEnabled}
+            className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+              lightKeysEnabled
+                ? 'border-emerald-400/45 bg-emerald-400/15 text-emerald-200'
+                : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Lightbulb className="h-3 w-3" aria-hidden="true" />
+            Leuchttasten
+          </button>
+
+          {/* Guide-Audio Toggle when in Playalong mode */}
+          {playbackMode === 'playalong' && (
+            <button
+              type="button"
+              onClick={() => setGuideAudioEnabled((v) => !v)}
+              aria-pressed={guideAudioEnabled}
+              title="Original-Klavierbegleitung beim Mitspielen hören oder stummschalten"
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                guideAudioEnabled
+                  ? 'border-sky-400/45 bg-sky-400/15 text-sky-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {guideAudioEnabled ? 'Vorspiel-Ton An' : 'Nur eigenes Spiel'}
+            </button>
+          )}
+
+          {/* Hand Filter (when practicing) */}
+          {playbackMode !== 'playback' && (
+            <div
+              className="inline-flex h-7 items-center rounded-md border border-white/[0.08] bg-white/[0.03] p-0.5 shrink-0"
+              role="group"
+              aria-label="Übungs-Hand wählen"
+            >
+              {(['both', 'right', 'left'] as const).map((h) => (
+                <button
+                  key={h}
+                  type="button"
+                  onClick={() => setPracticeHand(h)}
+                  aria-pressed={practiceHand === h}
+                  className={`h-6 rounded px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    practiceHand === h
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {h === 'both' ? 'Beide' : h === 'right' ? 'Rechts' : 'Links'}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Tempo Slider (25% - 150%) */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label htmlFor="song-tempo-slider" className="text-[11px] text-slate-400 whitespace-nowrap">
+              Tempo
+            </label>
+            <input
+              id="song-tempo-slider"
+              type="range"
+              min={0.25}
+              max={1.5}
+              step={0.05}
+              value={tempoScale}
+              onChange={(e) => setTempoScale(parseFloat(e.target.value))}
+              className="studio-slider w-16"
+            />
+            <span className="w-9 font-mono text-[11px] tabular-nums text-slate-200">
+              {Math.round(tempoScale * 100)}%
+            </span>
+          </div>
+
+          {/* Rewind -5s + A-B Loop */}
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleSeekSong(playheadMsRef.current - 5000)}
+              title="5 Sekunden zurück"
+              aria-label="5 Sekunden zurückspulen"
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.08] bg-white/[0.03] px-2 text-[11px] text-slate-300 hover:bg-white/[0.08]"
+            >
+              <Rewind className="h-3 w-3" aria-hidden="true" />
+              -5s
+            </button>
+            <button
+              type="button"
+              onClick={handleCycleAbLoop}
+              title="A-B Schleife setzen (1. Klick = A, 2. Klick = B, 3. Klick = Aus)"
+              className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                loopA !== null && loopB !== null
+                  ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                  : loopA !== null
+                  ? 'border-sky-400/45 bg-sky-400/15 text-sky-200'
+                  : 'border-white/[0.08] bg-white/[0.03] text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Repeat className="h-3 w-3" aria-hidden="true" />
+              {loopA !== null && loopB !== null
+                ? `Loop ${formatDurationMs(loopA)}–${formatDurationMs(loopB)}`
+                : loopA !== null
+                ? `A: ${formatDurationMs(loopA)} → B?`
+                : 'A–B Loop'}
+            </button>
+          </div>
+
+          {/* Interactive Timeline Scrubber */}
+          <div className="flex flex-1 min-w-[160px] items-center gap-2">
+            <span className="font-mono text-[11px] tabular-nums text-slate-400 whitespace-nowrap">
+              {formatDurationMs(scrubberMs)}
+            </span>
+            <input
+              type="range"
+              aria-label="Song-Position"
+              min={0}
+              max={Math.max(1000, activeSong.durationMs)}
+              step={50}
+              value={Math.min(activeSong.durationMs, scrubberMs)}
+              onChange={(e) => handleSeekSong(Number(e.target.value))}
+              className="studio-slider flex-1"
+            />
+            <span className="font-mono text-[11px] tabular-nums text-slate-400 whitespace-nowrap">
+              {formatDurationMs(activeSong.durationMs)}
+            </span>
+          </div>
+
+          {/* Learning / Auto-Stopp status readout (unboxed metadata) */}
+          {autoStopEnabled && (
+            <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums whitespace-nowrap shrink-0">
+              {waitingLabel ? (
+                <span className="font-semibold text-emerald-300">
+                  Drücke: {waitingLabel}
+                </span>
+              ) : (
+                <span className="text-slate-400">Bereit</span>
+              )}
+              <span className="text-slate-600" aria-hidden="true">·</span>
+              <span className="text-slate-300">
+                {learnHits} Treffer · Serie {learnStreak}
+              </span>
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Post-Recording Quick Action Banner */}
+      {recentRecordingBanner && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-400/25 bg-emerald-950/35 px-4 py-2 text-xs text-emerald-100"
+        >
+          <span>
+            <strong>{recentRecordingBanner.title}</strong> dauerhaft gespeichert ({recentRecordingBanner.noteCount} Töne · {formatDurationMs(recentRecordingBanner.durationMs)}).
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                void handleSelectStoredMidi(recentRecordingBanner.id, false);
+                setRecentRecordingBanner(null);
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-emerald-400/40 bg-emerald-400/15 px-2.5 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-400/25"
+            >
+              <Play className="h-3 w-3" aria-hidden="true" />
+              Abspielen
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void handleSelectStoredMidi(recentRecordingBanner.id, true);
+                setRecentRecordingBanner(null);
+              }}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/15 px-2.5 text-[11px] font-semibold text-sky-100 hover:bg-sky-400/25"
+            >
+              <GraduationCap className="h-3 w-3" aria-hidden="true" />
+              Mit Leuchttasten üben
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDownloadStoredMidi(recentRecordingBanner.id)}
+              className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.15] bg-white/[0.06] px-2.5 text-[11px] font-medium text-white hover:bg-white/[0.12]"
+            >
+              <Download className="h-3 w-3" aria-hidden="true" />
+              .mid laden
+            </button>
+            <button
+              type="button"
+              onClick={() => setRecentRecordingBanner(null)}
+              aria-label="Hinweis schließen"
+              className="p-1 text-slate-400 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Full-Bleed Rousseau / SeeMusic Concert Canvas */}
       <div
@@ -1723,6 +2731,20 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         onSendCommand={handleSendRemoteCommand}
         onOpenPairing={() => setPairingPanelOpen(true)}
         onClose={() => setRemoteCalibOpen(false)}
+      />
+
+      {/* MIDI Songs, Recordings & Free MIDI Library Links Modal */}
+      <MidiLibraryModal
+        isOpen={midiLibraryOpen}
+        onClose={() => setMidiLibraryOpen(false)}
+        storedMidis={storedMidis}
+        activeSongId={activeSongId}
+        errorMessage={midiError}
+        onUploadMidiFiles={(files) => void handleUploadMidiFiles(files)}
+        onSelectBuiltinSong={handleSelectBuiltinSong}
+        onSelectStoredMidi={(id, learn) => void handleSelectStoredMidi(id, learn)}
+        onDownloadStoredMidi={(id) => void handleDownloadStoredMidi(id)}
+        onDeleteStoredMidi={(id) => void handleDeleteStoredMidi(id)}
       />
     </main>
   );

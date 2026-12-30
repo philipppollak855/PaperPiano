@@ -92,6 +92,9 @@ fun PaperPianoHud(
     activeNotesLabel: String,
     keys: List<KeySpec>,
     activeMidiNotes: Set<Int>,
+    guideLeftNotes: Set<Int> = emptySet(),
+    guideRightNotes: Set<Int> = emptySet(),
+    guideWaitingNotes: Set<Int> = emptySet(),
     quadCorners: List<Point2f>,
     cameraAspectRatio: Float,
     mirrorX: Boolean,
@@ -274,9 +277,17 @@ fun PaperPianoHud(
                         lineTo(k3.x, k3.y)
                         close()
                     }
-                    val fill = if (key.midi in activeMidiNotes) Color(0xAA38BDF8) else Color(0x28FFFFFF)
+                    val fill = when {
+                        key.midi in activeMidiNotes -> Color(0xBB38BDF8)
+                        key.midi in guideWaitingNotes -> Color(0xC810B981)
+                        key.midi in guideRightNotes -> Color(0x7838BDF8)
+                        key.midi in guideLeftNotes -> Color(0x786366F1)
+                        else -> Color(0x28FFFFFF)
+                    }
+                    val strokeColor = if (key.midi in guideWaitingNotes) Color(0xFFA7F3D0) else Color(0x66CBD5E1)
+                    val strokeWidth = if (key.midi in guideWaitingNotes) 2.6f else 1.2f
                     drawPath(path, color = fill)
-                    drawPath(path, color = Color(0x66CBD5E1), style = Stroke(width = 1.2f))
+                    drawPath(path, color = strokeColor, style = Stroke(width = strokeWidth))
                 }
 
                 keys.filter { it.isBlack }.forEach { key ->
@@ -291,8 +302,17 @@ fun PaperPianoHud(
                         lineTo(k3.x, k3.y)
                         close()
                     }
-                    val fill = if (key.midi in activeMidiNotes) Color(0xCCF59E0B) else Color(0xAE090C12)
+                    val fill = when {
+                        key.midi in activeMidiNotes -> Color(0xCCF59E0B)
+                        key.midi in guideWaitingNotes -> Color(0xDD10B981)
+                        key.midi in guideRightNotes -> Color(0xB80EA5E9)
+                        key.midi in guideLeftNotes -> Color(0xB84F46E5)
+                        else -> Color(0xAE090C12)
+                    }
                     drawPath(path, color = fill)
+                    if (key.midi in guideWaitingNotes) {
+                        drawPath(path, color = Color(0xFFA7F3D0), style = Stroke(width = 2.2f))
+                    }
                 }
 
                 val borderPath = Path().apply {
