@@ -667,36 +667,40 @@ private fun SettingsControlDialog(
                             }
                         }
 
-                        SettingsSectionCard(title = "Kamera & Erkennung drehen / spiegeln") {
+                        SettingsSectionCard(title = "Kamera & Erkennung spiegeln (kombinierbar)") {
                             Row(
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 FilterChip(
                                     selected = autoMirrorEnabled,
-                                    onClick = { onSelectMirrorMode(true, false, false) },
-                                    label = { Text("Auto", fontSize = 12.sp) },
+                                    onClick = { onSelectMirrorMode(!autoMirrorEnabled, mirrorX, mirrorY) },
+                                    label = { Text(if (autoMirrorEnabled) "Auto ✓" else "Auto", fontSize = 12.sp) },
                                 )
                                 FilterChip(
-                                    selected = !autoMirrorEnabled && !mirrorX && !mirrorY,
+                                    selected = mirrorX,
+                                    onClick = { onSelectMirrorMode(false, !mirrorX, mirrorY) },
+                                    label = { Text(if (mirrorX) "Spiegel X ✓" else "Spiegel X", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = mirrorY,
+                                    onClick = { onSelectMirrorMode(false, mirrorX, !mirrorY) },
+                                    label = { Text(if (mirrorY) "Spiegel Y ✓" else "Spiegel Y", fontSize = 12.sp) },
+                                )
+                                FilterChip(
+                                    selected = mirrorX && mirrorY,
+                                    onClick = {
+                                        val bothOn = mirrorX && mirrorY
+                                        onSelectMirrorMode(false, !bothOn, !bothOn)
+                                    },
+                                    label = { Text("180° (X+Y)", fontSize = 12.sp) },
+                                )
+                                OutlinedButton(
                                     onClick = { onSelectMirrorMode(false, false, false) },
-                                    label = { Text("Normal", fontSize = 12.sp) },
-                                )
-                                FilterChip(
-                                    selected = !autoMirrorEnabled && mirrorX && mirrorY,
-                                    onClick = { onSelectMirrorMode(false, true, true) },
-                                    label = { Text("180°", fontSize = 12.sp) },
-                                )
-                                FilterChip(
-                                    selected = !autoMirrorEnabled && mirrorX && !mirrorY,
-                                    onClick = { onSelectMirrorMode(false, true, false) },
-                                    label = { Text("Spiegel X", fontSize = 12.sp) },
-                                )
-                                FilterChip(
-                                    selected = !autoMirrorEnabled && !mirrorX && mirrorY,
-                                    onClick = { onSelectMirrorMode(false, false, true) },
-                                    label = { Text("Spiegel Y", fontSize = 12.sp) },
-                                )
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Normal", fontSize = 12.sp)
+                                }
                             }
                         }
 
