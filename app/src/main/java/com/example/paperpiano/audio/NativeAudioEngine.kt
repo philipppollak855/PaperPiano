@@ -64,9 +64,16 @@ class NativeAudioEngine {
 
     fun loadSoundFontFromUri(context: Context, uri: Uri, displayName: String = "custom.sf2"): List<SoundFontPreset>? {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        return loadAndPersistSoundFontBytes(context, bytes, displayName)
+    }
+
+    fun loadAndPersistSoundFontBytes(
+        context: Context,
+        bytes: ByteArray,
+        displayName: String,
+    ): List<SoundFontPreset>? {
         if (!nativeLoadSoundFont(bytes)) return null
 
-        // Persist permanently in internal app storage so Yamaha Grand / Organ stay ready on restart
         val dir = java.io.File(context.filesDir, "soundfonts").apply { mkdirs() }
         val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val target = java.io.File(dir, if (safeName.endsWith(".sf2", true)) safeName else "$safeName.sf2")
@@ -77,6 +84,49 @@ class NativeAudioEngine {
             .apply()
 
         return nativeGetPresets().mapIndexed { idx, name -> SoundFontPreset(idx, name) }
+    }
+
+    suspend fun downloadAndLoadSoundFont(
+        context: Context,
+        url: String,
+        fileName: String,
+        onProgress: (Int) -> Unit,
+    ): List<SoundFontPreset>? = kotlinx.coroutines.withContext(Dispatchers.IO) {
+        runCatching {
+            val conn = (java.net.URL(url).openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 12_000
+                readTimeout = 30_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "PaperPianoCV-Android")
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@withContext null
+            }
+            val total = conn.contentLengthLong
+            val out = java.io.ByteArrayOutputStream()
+            conn.inputStream.use { input ->
+                val buf = ByteArray(16 * 1024)
+                var downloaded = 0L
+                var lastPct = -1
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    downloaded += read
+                    if (total > 0L) {
+                        val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 100)
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress(pct)
+                        }
+                    }
+                }
+            }
+            conn.disconnect()
+            loadAndPersistSoundFontBytes(context, out.toByteArray(), fileName)
+        }.getOrNull()
     }
 
     /**

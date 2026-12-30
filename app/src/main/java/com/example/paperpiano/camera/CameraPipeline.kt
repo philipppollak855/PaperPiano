@@ -111,11 +111,15 @@ class CameraPipeline(
     ) {
         val selector = buildSelectorForOption(option)
 
+        val displayRot = previewView.display?.rotation ?: android.view.Surface.ROTATION_90
+
         val preview = Preview.Builder()
+            .setTargetRotation(displayRot)
             .build()
             .also { it.surfaceProvider = previewView.surfaceProvider }
 
         val analysis = ImageAnalysis.Builder()
+            .setTargetRotation(displayRot)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
             .build()
@@ -141,6 +145,11 @@ class CameraPipeline(
 
         applyZoomRatio(boundCamera, activeOption.zoomRatio)
         applyCamera2Controls(boundCamera, lockFocusAndExposure, activeOption.macroMode)
+    }
+
+    fun updateTargetRotation(surfaceRotation: Int) {
+        activePreview?.targetRotation = surfaceRotation
+        activeAnalysis?.targetRotation = surfaceRotation
     }
 
     private fun applyZoomRatio(camera: Camera, targetZoom: Float) {

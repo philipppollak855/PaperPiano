@@ -17,8 +17,8 @@ data class ArucoUpdateResult(
     val updated: Boolean,
     val visibleMarkerIds: Set<Int>,
     val trackedCount: Int,
-    val recommendedFlipX: Boolean = false,
-    val recommendedFlipY: Boolean = false,
+    val requestFlipX: Boolean = false,
+    val requestFlipY: Boolean = false,
 )
 
 /**
@@ -28,7 +28,8 @@ data class ArucoUpdateResult(
  *   zusammen mit der lokalen Marker-Breite für den exakten 3-mm-Spalt bis zur Klaviatur-Ecke
  *   (eliminiert vertikale Kippfehler durch kleine Einzelmarker-Kanten!)
  * - Toleriert temporäre Hand-Verdeckung (20s Marker-Gedächtnis + Parallelogramm-Ergänzung)
- * - Erkennt automatisch Spiegelung / 180°-Drehung der Kamera anhand der Marker-Geometrie
+ * - Erkennt automatisch, wenn das Analyse-Kamerabild auf dem Kopf steht oder gespiegelt ist,
+ *   und löst eine vollständige Bild+Erkennungs-Invertierung mit Cooldown aus
  */
 class ArucoHomography {
     private val dictionary = Objdetect.getPredefinedDictionary(Objdetect.DICT_4X4_50)
@@ -52,12 +53,11 @@ class ArucoHomography {
 
     private val trackedMarkers = arrayOfNulls<TrackedMarker>(4)
 
-    // Hysteresis state for automatic camera mirroring / 180-degree flip
-    private var stableFlipX: Boolean = false
-    private var stableFlipY: Boolean = false
+    // Hysteresis + cooldown for one-shot full-pipeline bitmap flip requests
     private var pendingFlipX: Boolean = false
     private var pendingFlipY: Boolean = false
     private var pendingFlipFrames: Int = 0
+    private var lastFlipRequestMs: Long = 0L
 
     private var hUnitToScreen: Mat? = null
     private var hScreenToUnit: Mat? = null
@@ -67,6 +67,7 @@ class ArucoHomography {
         // Marker size is 18 mm (compact) .. 24 mm (846 mm 1:1 grand), so 3 / 20.5 = 0.146 yields <0.5 mm error across all sizes.
         private const val MARKER_TO_KB_GAP_RATIO = 0.146f
         private const val MARKER_MEMORY_MS = 20_000L
+        private const val FLIP_COOLDOWN_MS = 1_200L
     }
 
     init {
@@ -95,6 +96,9 @@ class ArucoHomography {
         for (i in 0..3) {
             trackedMarkers[i] = null
         }
+        pendingFlipX = false
+        pendingFlipY = false
+        pendingFlipFrames = 0
     }
 
     fun updateManualCorners(newCorners: List<Point2f>) {
@@ -109,7 +113,7 @@ class ArucoHomography {
      */
     fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0) {
-            return ArucoUpdateResult(false, emptySet(), 0, stableFlipX, stableFlipY)
+            return ArucoUpdateResult(false, emptySet(), 0)
         }
 
         val detectedCorners = ArrayList<Mat>()
@@ -188,7 +192,7 @@ class ArucoHomography {
                 val m = trackedMarkers[it]
                 m != null && nowMs - m.lastSeenMs <= MARKER_MEMORY_MS
             }
-            return ArucoUpdateResult(false, visibleIds, activeMemory, stableFlipX, stableFlipY)
+            return ArucoUpdateResult(false, visibleIds, activeMemory)
         }
 
         // Gather all fresh or recently-remembered markers
@@ -241,26 +245,38 @@ class ArucoHomography {
                 corners = ordered
                 recomputeFromCorners(ordered)
 
-                // Detect whether raw camera view is mirrored horizontally or upside-down
+                // Check if the CURRENTLY processed analysis bitmap is upside-down or mirrored.
+                // Emit a one-shot flip request after 3 stable frames (with cooldown) so MainActivity flips
+                // BOTH PreviewView AND the source bitmap (ArUco + MediaPipe + Shadow + Keys all flip together!).
                 val wantFlipX = (ordered[0].x + ordered[3].x) > (ordered[1].x + ordered[2].x)
                 val wantFlipY = (ordered[0].y + ordered[1].y) > (ordered[2].y + ordered[3].y)
-                if (wantFlipX == pendingFlipX && wantFlipY == pendingFlipY) {
-                    pendingFlipFrames++
-                    if (pendingFlipFrames >= 3) {
-                        stableFlipX = wantFlipX
-                        stableFlipY = wantFlipY
+                var reqX = false
+                var reqY = false
+                if (wantFlipX || wantFlipY) {
+                    if (wantFlipX == pendingFlipX && wantFlipY == pendingFlipY) {
+                        pendingFlipFrames++
+                        if (pendingFlipFrames >= 3 && nowMs - lastFlipRequestMs >= FLIP_COOLDOWN_MS) {
+                            reqX = wantFlipX
+                            reqY = wantFlipY
+                            lastFlipRequestMs = nowMs
+                            pendingFlipFrames = 0
+                        }
+                    } else {
+                        pendingFlipX = wantFlipX
+                        pendingFlipY = wantFlipY
+                        pendingFlipFrames = 1
                     }
                 } else {
-                    pendingFlipX = wantFlipX
-                    pendingFlipY = wantFlipY
-                    pendingFlipFrames = 1
+                    pendingFlipX = false
+                    pendingFlipY = false
+                    pendingFlipFrames = 0
                 }
 
-                return ArucoUpdateResult(true, visibleIds, 4, stableFlipX, stableFlipY)
+                return ArucoUpdateResult(true, visibleIds, 4, reqX, reqY)
             }
         }
 
-        return ArucoUpdateResult(false, visibleIds, validCount, stableFlipX, stableFlipY)
+        return ArucoUpdateResult(false, visibleIds, validCount)
     }
 
     private fun unitVector(from: Point2f?, to: Point2f?): Point2f? {

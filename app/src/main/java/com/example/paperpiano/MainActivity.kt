@@ -2,10 +2,17 @@ package com.example.paperpiano
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.hardware.display.DisplayManager
+import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Surface
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -22,6 +29,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.example.paperpiano.audio.AcousticTapMonitor
 import com.example.paperpiano.audio.NativeAudioEngine
+import com.example.paperpiano.audio.Sf2CatalogItem
 import com.example.paperpiano.camera.CameraLensOption
 import com.example.paperpiano.camera.CameraPipeline
 import com.example.paperpiano.logic.FingerKeyboardSample
@@ -31,6 +39,7 @@ import com.example.paperpiano.network.PartnerLinkState
 import com.example.paperpiano.network.PartnerStreamClient
 import com.example.paperpiano.ui.PaperPianoHud
 import com.example.paperpiano.update.AppUpdater
+import com.example.paperpiano.update.AvailableUpdate
 import com.example.paperpiano.update.UpdateUiState
 import com.example.paperpiano.vision.ArucoHomography
 import com.example.paperpiano.vision.FingertipPoint
@@ -51,9 +60,12 @@ class MainActivity : ComponentActivity() {
     private lateinit var handTracker: HandTracker
     private lateinit var cameraPipeline: CameraPipeline
     private lateinit var appUpdater: AppUpdater
+    private var displayManager: DisplayManager? = null
 
     private var presetsState by mutableStateOf(NativeAudioEngine.GM_QUICK_PRESETS)
     private var selectedPresetIdx by mutableIntStateOf(0)
+    private var downloadingSf2Id by mutableStateOf<String?>(null)
+    private var downloadingSf2Progress by mutableIntStateOf(0)
     private var isLocked by mutableStateOf(false)
     private var availableLenses by mutableStateOf(listOf(CameraPipeline.DEFAULT_MAIN_LENS))
     private var selectedLensId by mutableStateOf<String?>(null)
@@ -74,6 +86,17 @@ class MainActivity : ComponentActivity() {
     private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
     private var partnerCode by mutableStateOf("")
 
+    // Thread-safe mirror flags read on CameraX background analyzer thread so the ENTIRE pipeline
+    // (ArUco, MediaPipe HandTracker, Shadow-Contact, Key-Mapping AND PreviewView) inverts together!
+    @Volatile
+    private var activeMirrorX: Boolean = false
+
+    @Volatile
+    private var activeMirrorY: Boolean = false
+
+    @Volatile
+    private var lastDisplayRotation: Int = Surface.ROTATION_90
+
     private class LumaSnapshot(val width: Int, val height: Int, val luma: FloatArray)
 
     @Volatile
@@ -90,6 +113,15 @@ class MainActivity : ComponentActivity() {
         Point2f(0.955f, 0.78f), // Bottom-Right
         Point2f(0.045f, 0.78f), // Bottom-Left
     )
+
+    // Keeps CameraX ImageAnalysis rotation 100% synced whenever the phone rotates 180° in sensorLandscape
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) = Unit
+        override fun onDisplayRemoved(displayId: Int) = Unit
+        override fun onDisplayChanged(displayId: Int) {
+            syncDisplayRotationWithCamera()
+        }
+    }
 
     private val sf2PickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -127,9 +159,12 @@ class MainActivity : ComponentActivity() {
         if (restoredCorners != null) {
             arucoHomography.updateManualCorners(restoredCorners)
         }
-        // Always keep continuous ArUco self-calibration active on start (uses saved corners until markers are seen)
         autoArucoEnabled = true
         quadCorners = arucoHomography.corners
+
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        lastDisplayRotation = currentDisplayRotation()
+        displayManager?.registerDisplayListener(displayListener, Handler(Looper.getMainLooper()))
 
         // Automatically check GitHub Releases for a newer APK on startup
         checkForAppUpdateSilently()
@@ -200,7 +235,12 @@ class MainActivity : ComponentActivity() {
             onFrame = { imageProxy ->
                 val rawBitmap = imageProxy.toBitmap()
                 val rotation = imageProxy.imageInfo.rotationDegrees
-                val bitmap = if (rotation != 0) rotateBitmap(rawBitmap, rotation) else rawBitmap
+                val mx = activeMirrorX
+                val my = activeMirrorY
+
+                // Transform source bitmap identically to PreviewView (rotation + mirrorX/mirrorY)
+                // BEFORE OpenCV ArUco, MediaPipe HandTracker, and Shadow-Contact analysis!
+                val bitmap = transformCameraBitmap(rawBitmap, rotation, mx, my)
                 val ts = System.currentTimeMillis()
 
                 // Track real camera frame aspect ratio so PreviewView FILL_CENTER aligns pixel-for-pixel
@@ -211,10 +251,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Capture compact 160x90 grayscale snapshot for real-time fingertip shadow contact analysis
+                // Capture compact 160x90 grayscale snapshot from the ALREADY-oriented bitmap
                 latestLumaSnapshot = captureLumaSnapshot(bitmap)
 
-                // Continuous self-calibration from the 4 printed ArUco markers (runs at ~30 Hz for smooth 60 FPS)
+                // Continuous self-calibration from the 4 printed ArUco markers (~30 Hz)
                 if (autoArucoEnabled && !arucoHomography.isLocked) {
                     arucoFrameSkip = (arucoFrameSkip + 1) % 2
                     if (arucoFrameSkip == 0) {
@@ -228,12 +268,15 @@ class MainActivity : ComponentActivity() {
                         val updatedCorners = if (res.updated) arucoHomography.corners else null
                         runOnUiThread {
                             visibleMarkerIds = res.visibleMarkerIds
-                            if (updatedCorners != null) {
+                            if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
+                                // Invert BOTH PreviewView AND source analysis bitmap cleanly once!
+                                setMirrorState(
+                                    newX = activeMirrorX xor res.requestFlipX,
+                                    newY = activeMirrorY xor res.requestFlipY,
+                                )
+                                arucoHomography.resetMemory()
+                            } else if (updatedCorners != null) {
                                 quadCorners = updatedCorners
-                                if (autoMirrorEnabled) {
-                                    mirrorX = res.recommendedFlipX
-                                    mirrorY = res.recommendedFlipY
-                                }
                             }
                         }
                     }
@@ -270,6 +313,10 @@ class MainActivity : ComponentActivity() {
                     audioEngine.setPreset(program)
                 },
                 onImportSf2 = { sf2PickerLauncher.launch(arrayOf("*/*")) },
+                downloadingSf2Id = downloadingSf2Id,
+                downloadingSf2Progress = downloadingSf2Progress,
+                onDownloadSf2Item = { item -> downloadCatalogSoundFont(item) },
+                onOpenUrl = { url -> openExternalUrl(url) },
                 isLocked = isLocked,
                 onToggleLock = {
                     isLocked = !isLocked
@@ -337,23 +384,27 @@ class MainActivity : ComponentActivity() {
                 mirrorY = mirrorY,
                 autoMirrorEnabled = autoMirrorEnabled,
                 onCycleMirror = {
-                    // Cycle: Auto-Flip -> Horizontal Mirror -> 180° Flip -> Normal -> Auto-Flip
+                    // Cycle: Auto-Flip -> 180° -> Spiegel X -> Spiegel Y -> Normal -> Auto-Flip
                     when {
                         autoMirrorEnabled -> {
                             autoMirrorEnabled = false
-                            mirrorX = !mirrorX
-                        }
-                        mirrorX && !mirrorY -> {
-                            mirrorY = true
+                            setMirrorState(newX = true, newY = true)
                         }
                         mirrorX && mirrorY -> {
-                            mirrorX = false
-                            mirrorY = false
+                            setMirrorState(newX = true, newY = false)
+                        }
+                        mirrorX && !mirrorY -> {
+                            setMirrorState(newX = false, newY = true)
+                        }
+                        !mirrorX && mirrorY -> {
+                            setMirrorState(newX = false, newY = false)
                         }
                         else -> {
                             autoMirrorEnabled = true
+                            setMirrorState(newX = false, newY = false)
                         }
                     }
+                    arucoHomography.resetMemory()
                 },
                 updateState = updateState,
                 onTriggerUpdate = {
@@ -410,6 +461,70 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun setMirrorState(newX: Boolean, newY: Boolean) {
+        activeMirrorX = newX
+        activeMirrorY = newY
+        mirrorX = newX
+        mirrorY = newY
+    }
+
+    private fun currentDisplayRotation(): Int {
+        return previewView?.display?.rotation
+            ?: if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                display?.rotation ?: Surface.ROTATION_90
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_90
+            }
+    }
+
+    private fun syncDisplayRotationWithCamera() {
+        val rot = currentDisplayRotation()
+        if (rot != lastDisplayRotation) {
+            lastDisplayRotation = rot
+            if (::cameraPipeline.isInitialized) {
+                cameraPipeline.updateTargetRotation(rot)
+            }
+            if (::arucoHomography.isInitialized) {
+                arucoHomography.resetMemory()
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        syncDisplayRotationWithCamera()
+    }
+
+    private fun downloadCatalogSoundFont(item: Sf2CatalogItem) {
+        val directUrl = item.directSf2Url ?: return
+        if (downloadingSf2Id != null) return
+        downloadingSf2Id = item.id
+        downloadingSf2Progress = 0
+        lifecycleScope.launch {
+            val loaded = audioEngine.downloadAndLoadSoundFont(
+                context = this@MainActivity,
+                url = directUrl,
+                fileName = item.fileName,
+            ) { pct ->
+                runOnUiThread { downloadingSf2Progress = pct }
+            }
+            if (!loaded.isNullOrEmpty()) {
+                presetsState = loaded
+                selectedPresetIdx = 0
+                audioEngine.setPreset(0)
+            }
+            downloadingSf2Id = null
+            downloadingSf2Progress = 0
+        }
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }
+    }
+
     private fun checkForAppUpdateSilently(showChecking: Boolean = false) {
         if (showChecking) updateState = UpdateUiState.Checking
         lifecycleScope.launch {
@@ -422,7 +537,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startApkDownload(update: com.example.paperpiano.update.AvailableUpdate) {
+    private fun startApkDownload(update: AvailableUpdate) {
         updateState = UpdateUiState.Downloading(update.versionName, 0)
         lifecycleScope.launch {
             val res = appUpdater.downloadAndInstall(update) { pct ->
@@ -450,6 +565,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         keepScreenAwake()
         enterImmersiveMode()
+        syncDisplayRotationWithCamera()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -464,8 +580,12 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
-    private fun rotateBitmap(source: Bitmap, degrees: Int): Bitmap {
-        val matrix = Matrix().apply { postRotate(degrees.toFloat()) }
+    private fun transformCameraBitmap(source: Bitmap, rotation: Int, flipX: Boolean, flipY: Boolean): Bitmap {
+        if (rotation == 0 && !flipX && !flipY) return source
+        val matrix = Matrix().apply {
+            if (rotation != 0) postRotate(rotation.toFloat())
+            if (flipX || flipY) postScale(if (flipX) -1f else 1f, if (flipY) -1f else 1f)
+        }
         return Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
     }
 
@@ -525,7 +645,6 @@ class MainActivity : ComponentActivity() {
         val cx = (xNorm * frame.width).toInt().coerceIn(3, frame.width - 4)
         val cy = (yNorm * frame.height).toInt().coerceIn(3, frame.height - 4)
 
-        // 1. Inner contact ring right around/ahead of the fingertip (radius 2..3 px)
         var minContact = 1.0f
         var sumContact = 0f
         var contactCount = 0
@@ -542,7 +661,6 @@ class MainActivity : ComponentActivity() {
         }
         val avgContact = if (contactCount > 0) sumContact / contactCount else 0.5f
 
-        // 2. Outer paper reference ring (radius 6..9 px) -> use upper bright quartile to ignore black keys/finger
         val refSamples = FloatArray(32)
         var refCount = 0
         for (dy in -8..8 step 2) {
@@ -559,9 +677,8 @@ class MainActivity : ComponentActivity() {
         refSamples.sort(0, refCount)
         val paperRef = refSamples[(refCount * 3) / 4].coerceAtLeast(0.22f)
 
-        // Contrast between bright paper and immediate fingertip contact shadow
         val peakDarkening = ((paperRef - minContact) / paperRef).coerceIn(0f, 1f)
-        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceIn(0f, 1f)
+        val meanDarkening = ((paperRef - avgContact) / paperRef).coerceAtLeast(0f).coerceIn(0f, 1f)
         return (peakDarkening * 0.65f + meanDarkening * 0.35f).coerceIn(0f, 1f)
     }
 
@@ -596,6 +713,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        displayManager?.unregisterDisplayListener(displayListener)
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         partnerStream.disconnect()
         acousticMonitor.stop()

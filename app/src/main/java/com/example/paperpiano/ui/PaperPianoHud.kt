@@ -5,7 +5,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -13,12 +16,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.paperpiano.audio.Sf2CatalogItem
+import com.example.paperpiano.audio.Sf2Category
+import com.example.paperpiano.audio.SoundFontCatalog
 import com.example.paperpiano.audio.SoundFontPreset
 import com.example.paperpiano.camera.CameraLensOption
 import com.example.paperpiano.logic.KeySpec
@@ -31,8 +39,10 @@ import kotlin.math.hypot
 /**
  * Modul E: Kompakte Benutzeroberfläche (Compose Material 3, Querformat-Vollbild)
  * - Kontinuierliche Auto-ArUco-Selbstkalibrierung mit Live-Anzeige ("Auto 4/4")
- * - Automatische Kamera-Spiegelung/180°-Drehung anhand der 4 Markerpunkte
- * - Exakte FILL_CENTER-Koordinatenprojektion & In-App-Update-Button
+ * - Vollständige Bild+Erkennungs-Invertierung (Auto-Flip / 180° / Spiegel X / Spiegel Y)
+ * - Exakte FILL_CENTER-Koordinatenprojektion (1:1 deckungsgleich mit transformiertem Kamerabild)
+ * - Integrierter SF2-Instrumentenkatalog mit Kategorien, Direkt-Download & Links
+ * - Automatischer In-App-Update-Button
  */
 @Composable
 fun PaperPianoHud(
@@ -40,6 +50,10 @@ fun PaperPianoHud(
     selectedPresetIndex: Int,
     onSelectPreset: (Int) -> Unit,
     onImportSf2: () -> Unit,
+    downloadingSf2Id: String?,
+    downloadingSf2Progress: Int,
+    onDownloadSf2Item: (Sf2CatalogItem) -> Unit,
+    onOpenUrl: (String) -> Unit,
     isLocked: Boolean,
     onToggleLock: () -> Unit,
     autoArucoEnabled: Boolean,
@@ -78,14 +92,14 @@ fun PaperPianoHud(
 ) {
     var presetMenuOpen by remember { mutableStateOf(false) }
     var lensMenuOpen by remember { mutableStateOf(false) }
+    var sf2CatalogOpen by remember { mutableStateOf(false) }
+    var selectedSf2Category by remember { mutableStateOf(Sf2Category.ALL) }
     var activeDragIndex by remember { mutableIntStateOf(-1) }
     var draggingWholeBoard by remember { mutableStateOf(false) }
 
     // Keep latest state accessible inside pointerInput WITHOUT restarting pointerInput on every drag pixel!
     val latestCorners by rememberUpdatedState(quadCorners)
     val latestCamAspect by rememberUpdatedState(cameraAspectRatio)
-    val latestMirrorX by rememberUpdatedState(mirrorX)
-    val latestMirrorY by rememberUpdatedState(mirrorY)
     val latestOnUpdateCorners by rememberUpdatedState(onUpdateCorners)
     val latestOnFinishDrag by rememberUpdatedState(onFinishCornerDrag)
 
@@ -99,6 +113,8 @@ fun PaperPianoHud(
         cameraPreview()
 
         // 61-key perspective overlay + fingertip markers + smooth 4-corner & whole-board drag calibration
+        // Note: Both PreviewView AND the analysis bitmap are already mirrored/rotated identically,
+        // so camNormToViewPx / viewPxToCamNorm map 1:1 without any double inversion.
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -121,11 +137,8 @@ fun PaperPianoHud(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             val camAspect = latestCamAspect
-                            val mx = latestMirrorX
-                            val my = latestMirrorY
 
-                            // Convert camera corners into exact FILL_CENTER view pixel positions for hit testing
-                            val viewPts = corners.map { camNormToViewPx(it.x, it.y, w, h, camAspect, mx, my) }
+                            val viewPts = corners.map { camNormToViewPx(it.x, it.y, w, h, camAspect) }
                             var bestIdx = -1
                             var bestDist = hitRadiusPx
                             viewPts.forEachIndexed { idx, pt ->
@@ -142,7 +155,7 @@ fun PaperPianoHud(
                                 activeDragIndex = bestIdx
                                 draggingWholeBoard = false
                             } else {
-                                val touchCam = viewPxToCamNorm(offset.x, offset.y, w, h, camAspect, mx, my)
+                                val touchCam = viewPxToCamNorm(offset.x, offset.y, w, h, camAspect)
                                 if (isPointInsideQuad(touchCam.x, touchCam.y, corners)) {
                                     draggedIndex = -1
                                     moveAll = true
@@ -160,8 +173,6 @@ fun PaperPianoHud(
                             val w = size.width.toFloat().coerceAtLeast(1f)
                             val h = size.height.toFloat().coerceAtLeast(1f)
                             val camAspect = latestCamAspect
-                            val mx = latestMirrorX
-                            val my = latestMirrorY
 
                             if (draggedIndex in 0..3) {
                                 change.consume()
@@ -171,8 +182,6 @@ fun PaperPianoHud(
                                     w,
                                     h,
                                     camAspect,
-                                    mx,
-                                    my,
                                 )
                                 val nextCam = viewPxToCamNorm(
                                     currentPx.x + dragAmount.x,
@@ -180,8 +189,6 @@ fun PaperPianoHud(
                                     w,
                                     h,
                                     camAspect,
-                                    mx,
-                                    my,
                                 )
                                 val updated = corners.toMutableList()
                                 updated[draggedIndex] = Point2f(
@@ -191,8 +198,8 @@ fun PaperPianoHud(
                                 latestOnUpdateCorners(updated)
                             } else if (moveAll) {
                                 change.consume()
-                                val originCam = viewPxToCamNorm(0f, 0f, w, h, camAspect, mx, my)
-                                val shiftedCam = viewPxToCamNorm(dragAmount.x, dragAmount.y, w, h, camAspect, mx, my)
+                                val originCam = viewPxToCamNorm(0f, 0f, w, h, camAspect)
+                                val shiftedCam = viewPxToCamNorm(dragAmount.x, dragAmount.y, w, h, camAspect)
                                 val dx = shiftedCam.x - originCam.x
                                 val dy = shiftedCam.y - originCam.y
                                 val minX = corners.minOf { it.x }
@@ -227,10 +234,10 @@ fun PaperPianoHud(
             val h = size.height
 
             if (quadCorners.size == 4) {
-                val p0 = camNormToViewPx(quadCorners[0].x, quadCorners[0].y, w, h, cameraAspectRatio, mirrorX, mirrorY)
-                val p1 = camNormToViewPx(quadCorners[1].x, quadCorners[1].y, w, h, cameraAspectRatio, mirrorX, mirrorY)
-                val p2 = camNormToViewPx(quadCorners[2].x, quadCorners[2].y, w, h, cameraAspectRatio, mirrorX, mirrorY)
-                val p3 = camNormToViewPx(quadCorners[3].x, quadCorners[3].y, w, h, cameraAspectRatio, mirrorX, mirrorY)
+                val p0 = camNormToViewPx(quadCorners[0].x, quadCorners[0].y, w, h, cameraAspectRatio)
+                val p1 = camNormToViewPx(quadCorners[1].x, quadCorners[1].y, w, h, cameraAspectRatio)
+                val p2 = camNormToViewPx(quadCorners[2].x, quadCorners[2].y, w, h, cameraAspectRatio)
+                val p3 = camNormToViewPx(quadCorners[3].x, quadCorners[3].y, w, h, cameraAspectRatio)
 
                 fun bilinear(u: Float, v: Float): Offset {
                     val top = Offset(p0.x + (p1.x - p0.x) * u, p0.y + (p1.y - p0.y) * u)
@@ -311,7 +318,7 @@ fun PaperPianoHud(
 
             // Fingertip markers (Landmarks 4, 8, 12, 16, 20) projected accurately onto FILL_CENTER preview
             fingertips.forEach { tip ->
-                val center = camNormToViewPx(tip.xNorm, tip.yNorm, w, h, cameraAspectRatio, mirrorX, mirrorY)
+                val center = camNormToViewPx(tip.xNorm, tip.yNorm, w, h, cameraAspectRatio)
                 val touchingShadow = tip.shadowContact >= 0.42f
                 val markerColor = if (touchingShadow) Color(0xFFF59E0B) else Color(0xFF38BDF8)
                 drawCircle(
@@ -382,11 +389,16 @@ fun PaperPianoHud(
                 }
             }
 
+            // Categorized SF2 Catalog & Import Dialog trigger
             OutlinedButton(
-                onClick = onImportSf2,
+                onClick = { sf2CatalogOpen = true },
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
             ) {
-                Text(".sf2", fontSize = 12.sp)
+                Text(
+                    text = if (downloadingSf2Id != null) "SF2 $downloadingSf2Progress%" else "SF2 Katalog",
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
             }
 
             // Camera Lens Dropdown (0.5x Ultraweit, 1.0x Haupt, Makro, Tele)
@@ -426,13 +438,15 @@ fun PaperPianoHud(
                 },
             )
 
-            // Automatic or manual camera mirror/flip chip
+            // Full-Pipeline Camera + Recognition Mirror / 180° Flip chip
             FilterChip(
                 selected = autoMirrorEnabled || mirrorX || mirrorY,
                 onClick = onCycleMirror,
                 label = {
                     val label = when {
-                        autoMirrorEnabled && (mirrorX || mirrorY) -> "Auto-Flip ✓"
+                        autoMirrorEnabled && mirrorX && mirrorY -> "Auto 180° ✓"
+                        autoMirrorEnabled && mirrorX -> "Auto Spiegel ✓"
+                        autoMirrorEnabled && mirrorY -> "Auto Flip Y ✓"
                         autoMirrorEnabled -> "Auto-Flip"
                         mirrorX && mirrorY -> "180°"
                         mirrorX -> "Spiegel X"
@@ -539,31 +553,206 @@ fun PaperPianoHud(
                 maxLines = 1,
             )
         }
+
+        // Categorized SF2 Instrument Catalog Dialog
+        if (sf2CatalogOpen) {
+            Sf2CatalogDialog(
+                selectedCategory = selectedSf2Category,
+                onSelectCategory = { selectedSf2Category = it },
+                downloadingSf2Id = downloadingSf2Id,
+                downloadingSf2Progress = downloadingSf2Progress,
+                onDownloadItem = onDownloadSf2Item,
+                onOpenUrl = onOpenUrl,
+                onImportLocalSf2 = {
+                    sf2CatalogOpen = false
+                    onImportSf2()
+                },
+                onDismiss = { sf2CatalogOpen = false },
+            )
+        }
     }
 }
 
-/** Maps normalized camera coordinates [0..1] into PreviewView FILL_CENTER screen pixels (mirror-aware). */
+@Composable
+private fun Sf2CatalogDialog(
+    selectedCategory: Sf2Category,
+    onSelectCategory: (Sf2Category) -> Unit,
+    downloadingSf2Id: String?,
+    downloadingSf2Progress: Int,
+    onDownloadItem: (Sf2CatalogItem) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onImportLocalSf2: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val filteredItems = remember(selectedCategory) {
+        if (selectedCategory == Sf2Category.ALL) {
+            SoundFontCatalog.ITEMS
+        } else {
+            SoundFontCatalog.ITEMS.filter { it.category == selectedCategory }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .fillMaxHeight(0.88f),
+            shape = RoundedCornerShape(14.dp),
+            color = Color(0xFF0E1420),
+            tonalElevation = 6.dp,
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(14.dp)) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "SF2 SoundFont-Katalog nach Instrument",
+                            color = Color(0xFFF1F5F9),
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            text = "Direkt laden oder Link im Browser öffnen & über „Eigene .sf2“ importieren",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 11.sp,
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = onImportLocalSf2,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Eigene .sf2", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        ) {
+                            Text("Schließen", fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Instrument category filter chips
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Sf2Category.entries.forEach { cat ->
+                        FilterChip(
+                            selected = selectedCategory == cat,
+                            onClick = { onSelectCategory(cat) },
+                            label = { Text(cat.label, fontSize = 12.sp, maxLines = 1) },
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                HorizontalDivider(color = Color(0xFF1E293B))
+
+                // Catalog list
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(filteredItems, key = { it.id }) { item ->
+                        val isDownloading = downloadingSf2Id == item.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF131B2B), RoundedCornerShape(10.dp))
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = item.category.label.uppercase(),
+                                        color = Color(0xFF38BDF8),
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                    Text(
+                                        text = item.name,
+                                        color = Color(0xFFF8FAFC),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = "${item.sizeLabel} · ${item.license}",
+                                        color = Color(0xFF94A3B8),
+                                        fontSize = 11.sp,
+                                    )
+                                }
+                                Text(
+                                    text = item.instruments,
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 11.sp,
+                                )
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                OutlinedButton(
+                                    onClick = { onOpenUrl(item.directSf2Url ?: item.sourceUrl) },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Link", fontSize = 12.sp)
+                                }
+                                if (item.directSf2Url != null) {
+                                    Button(
+                                        onClick = { onDownloadItem(item) },
+                                        enabled = downloadingSf2Id == null,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = if (isDownloading) "$downloadingSf2Progress%" else "Laden",
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Maps normalized camera coordinates [0..1] (already mirrored/rotated identically to PreviewView) into FILL_CENTER screen pixels. */
 private fun camNormToViewPx(
     camX: Float,
     camY: Float,
     viewW: Float,
     viewH: Float,
     camAspect: Float,
-    mirrorX: Boolean,
-    mirrorY: Boolean,
 ): Offset {
-    val mx = if (mirrorX) 1f - camX else camX
-    val my = if (mirrorY) 1f - camY else camY
     val safeCam = camAspect.coerceIn(0.5f, 3.0f)
     val viewAspect = (viewW / viewH.coerceAtLeast(1f)).coerceIn(0.5f, 3.0f)
     return if (viewAspect >= safeCam) {
         val scaleY = viewAspect / safeCam
-        val vy = ((my - 0.5f) * scaleY + 0.5f) * viewH
-        Offset(mx * viewW, vy)
+        val vy = ((camY - 0.5f) * scaleY + 0.5f) * viewH
+        Offset(camX * viewW, vy)
     } else {
         val scaleX = safeCam / viewAspect
-        val vx = ((mx - 0.5f) * scaleX + 0.5f) * viewW
-        Offset(vx, my * viewH)
+        val vx = ((camX - 0.5f) * scaleX + 0.5f) * viewW
+        Offset(vx, camY * viewH)
     }
 }
 
@@ -574,24 +763,18 @@ private fun viewPxToCamNorm(
     viewW: Float,
     viewH: Float,
     camAspect: Float,
-    mirrorX: Boolean,
-    mirrorY: Boolean,
 ): Point2f {
     val safeCam = camAspect.coerceIn(0.5f, 3.0f)
     val viewAspect = (viewW / viewH.coerceAtLeast(1f)).coerceIn(0.5f, 3.0f)
     val vx = px / viewW.coerceAtLeast(1f)
     val vy = py / viewH.coerceAtLeast(1f)
-    val raw = if (viewAspect >= safeCam) {
+    return if (viewAspect >= safeCam) {
         val scaleY = viewAspect / safeCam
         Point2f(vx, (vy - 0.5f) / scaleY + 0.5f)
     } else {
         val scaleX = safeCam / viewAspect
         Point2f((vx - 0.5f) / scaleX + 0.5f, vy)
     }
-    return Point2f(
-        if (mirrorX) 1f - raw.x else raw.x,
-        if (mirrorY) 1f - raw.y else raw.y,
-    )
 }
 
 private fun isPointInsideQuad(x: Float, y: Float, quad: List<Point2f>): Boolean {

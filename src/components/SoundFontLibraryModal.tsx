@@ -1,12 +1,14 @@
-import React, { useRef, useState } from 'react';
-import { Check, Download, ExternalLink, FolderOpen, HardDrive, Trash2, X } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { Check, Download, ExternalLink, FolderOpen, HardDrive, Search, Trash2, X } from 'lucide-react';
 import {
   formatBytes,
   type StoredSoundFontMeta,
 } from '../audio/soundFontStorage';
 import {
   CURATED_SOUNDFONTS,
+  SF2_CATEGORIES,
   type CuratedSoundFont,
+  type Sf2CategoryId,
 } from '../data/soundFontCatalog';
 
 interface SoundFontLibraryModalProps {
@@ -25,6 +27,7 @@ interface SoundFontLibraryModalProps {
 }
 
 type ModalTab = 'catalog' | 'library';
+type CategoryFilter = 'all' | Sf2CategoryId;
 
 export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
   isOpen,
@@ -42,6 +45,29 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [tab, setTab] = useState<ModalTab>('catalog');
+  const [selectedCategory, setSelectedCategory] = useState<CategoryFilter>('all');
+  const [query, setQuery] = useState('');
+
+  const categoryCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: CURATED_SOUNDFONTS.length };
+    for (const item of CURATED_SOUNDFONTS) {
+      counts[item.category] = (counts[item.category] ?? 0) + 1;
+    }
+    return counts;
+  }, []);
+
+  const filteredCatalog = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return CURATED_SOUNDFONTS.filter((item) => {
+      if (selectedCategory !== 'all' && item.category !== selectedCategory) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.description.toLowerCase().includes(q) ||
+        item.instrumentTags.some((t) => t.toLowerCase().includes(q))
+      );
+    });
+  }, [selectedCategory, query]);
 
   if (!isOpen) return null;
 
@@ -52,15 +78,15 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
       aria-modal="true"
       aria-labelledby="sf2-library-title"
     >
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-slate-700 bg-[#0D1119] text-slate-100">
+      <div className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-slate-700 bg-[#0D1119] text-slate-100">
         {/* Header */}
         <div className="flex items-center justify-between gap-4 border-b border-slate-800 px-5 py-3.5">
           <div>
             <h2 id="sf2-library-title" className="text-sm font-semibold text-slate-100">
-              SoundFont-Bibliothek &amp; Katalog (.sf2)
+              SoundFont-Katalog nach Instrument (.sf2) &amp; Bibliothek
             </h2>
             <p className="mt-0.5 text-xs text-slate-400">
-              Offline-Speicherung im Browser (IndexedDB) · TimGM6mb &amp; GeneralUser GS v1.44 werden im Android-APK-Build automatisch eingebettet.
+              Kategorisiert nach Instrument mit Direkt-Download &amp; Quellen-Links · Offline-Speicherung im Browser und direkt in der Android-App.
             </p>
           </div>
           <button
@@ -86,7 +112,7 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
                   : 'text-slate-400 hover:text-slate-100'
               }`}
             >
-              SoundFont-Katalog ({CURATED_SOUNDFONTS.length})
+              Instrumenten-Katalog ({CURATED_SOUNDFONTS.length})
             </button>
             <button
               type="button"
@@ -102,7 +128,23 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
             </button>
           </div>
 
-          <div>
+          <div className="flex items-center gap-2">
+            {tab === 'catalog' && (
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="Instrument suchen (z. B. Rhodes, Orgel)…"
+                  className="w-52 rounded-md border border-slate-800 bg-[#0D1119] py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-cyan-500/60 focus:outline-none"
+                />
+              </div>
+            )}
+
             <input
               ref={inputRef}
               type="file"
@@ -125,10 +167,46 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
               className="inline-flex items-center gap-1.5 rounded-md bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
             >
               <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-              {isUploading ? 'Speichere …' : 'Eigene .sf2 hochladen'}
+              {isUploading ? 'Speichere …' : 'Eigene .sf2 laden'}
             </button>
           </div>
         </div>
+
+        {/* Instrument Category Filter Bar */}
+        {tab === 'catalog' && (
+          <div className="flex items-center gap-1.5 overflow-x-auto border-b border-slate-800/80 bg-[#0B0F17] px-5 py-2">
+            <button
+              type="button"
+              onClick={() => setSelectedCategory('all')}
+              aria-pressed={selectedCategory === 'all'}
+              className={`rounded border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                selectedCategory === 'all'
+                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                  : 'border-slate-800 bg-[#0D1119] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+              }`}
+            >
+              Alle ({categoryCounts.all})
+            </button>
+            {SF2_CATEGORIES.map((cat) => {
+              const active = selectedCategory === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => setSelectedCategory(cat.id)}
+                  aria-pressed={active}
+                  className={`rounded border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 bg-[#0D1119] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  {cat.label} ({categoryCounts[cat.id] ?? 0})
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4">
@@ -140,109 +218,113 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
 
           {tab === 'catalog' && (
             <div className="divide-y divide-slate-800 rounded-md border border-slate-800 bg-[#090C12]">
-              {CURATED_SOUNDFONTS.map((item) => {
-                const storedMatch = storedBanks.find(
-                  (b) => b.fileName.toLowerCase() === item.fileName.toLowerCase() || b.id === `catalog-${item.id}`
-                );
-                const isActive = storedMatch !== undefined && activeBankId === storedMatch.id;
-                const isDownloading = downloadingCatalogId === item.id;
+              {filteredCatalog.length === 0 ? (
+                <div className="px-4 py-8 text-center text-xs text-slate-500">
+                  Keine SoundFonts für diese Suche gefunden.
+                </div>
+              ) : (
+                filteredCatalog.map((item) => {
+                  const storedMatch = storedBanks.find(
+                    (b) => b.fileName.toLowerCase() === item.fileName.toLowerCase() || b.id === `catalog-${item.id}`
+                  );
+                  const isActive = storedMatch !== undefined && activeBankId === storedMatch.id;
+                  const isDownloading = downloadingCatalogId === item.id;
+                  const catLabel = SF2_CATEGORIES.find((c) => c.id === item.category)?.shortLabel ?? item.category;
 
-                const statusTone =
-                  item.mobileReady === 'apk-default'
-                    ? 'text-emerald-400'
-                    : item.mobileReady === 'recommended'
-                    ? 'text-cyan-400'
-                    : item.mobileReady === 'large'
-                    ? 'text-amber-400'
-                    : 'text-rose-400';
+                  const statusTone =
+                    item.mobileReady === 'apk-default'
+                      ? 'text-emerald-400'
+                      : item.mobileReady === 'recommended'
+                      ? 'text-cyan-400'
+                      : item.mobileReady === 'large'
+                      ? 'text-amber-400'
+                      : 'text-rose-400';
 
-                return (
-                  <div
-                    key={item.id}
-                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3"
-                  >
-                    <div className="min-w-0 space-y-1">
-                      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                        <span className="text-xs font-semibold text-slate-100">
-                          {item.name}
-                        </span>
-                        <span className="font-mono text-[11px] tabular-nums text-slate-400">
-                          {item.sizeLabel} · {item.license}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-400 leading-relaxed">
-                        {item.description}
-                      </p>
-                      <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                        <span className={`font-medium ${statusTone}`}>
-                          {item.recommendation}
-                        </span>
-                        <span className="text-slate-600" aria-hidden="true">·</span>
-                        <a
-                          href={item.sourceUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-slate-400 hover:text-cyan-300 underline decoration-slate-700 underline-offset-2"
-                        >
-                          {item.sourceLabel}
-                          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                        </a>
-                      </div>
-
-                      {isDownloading && (
-                        <div className="pt-1.5 flex items-center gap-2">
-                          <div className="h-1.5 flex-1 overflow-hidden rounded-sm bg-slate-800">
-                            <div
-                              className="h-full bg-cyan-400 transition-transform duration-150 origin-left"
-                              style={{ transform: `scaleX(${Math.max(0.06, downloadProgress ?? 0.15)})` }}
-                            />
-                          </div>
-                          <span className="font-mono text-[11px] tabular-nums text-cyan-300">
-                            {downloadProgress !== null ? `${Math.round(downloadProgress * 100)}%` : 'Lädt …'}
+                  return (
+                    <div
+                      key={item.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <span className="rounded bg-slate-800/90 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide text-cyan-300">
+                            {catLabel}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-100">
+                            {item.name}
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-slate-400">
+                            {item.sizeLabel} · {item.license}
                           </span>
                         </div>
-                      )}
-                    </div>
+                        <p className="text-xs text-slate-400 leading-relaxed">
+                          {item.description}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px]">
+                          <span className="text-slate-500">
+                            {item.instrumentTags.join(' · ')}
+                          </span>
+                          <span className="text-slate-700" aria-hidden="true">|</span>
+                          <span className={`font-medium ${statusTone}`}>
+                            {item.recommendation}
+                          </span>
+                        </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      {storedMatch ? (
-                        <button
-                          type="button"
-                          onClick={() => onSelectBank(storedMatch.id)}
-                          className={`inline-flex items-center gap-1 rounded border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                            isActive
-                              ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                              : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/60'
-                          }`}
-                        >
-                          {isActive && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
-                          {isActive ? 'Aktiv' : 'Aktivieren'}
-                        </button>
-                      ) : item.directSf2Url ? (
-                        <button
-                          type="button"
-                          disabled={downloadingCatalogId !== null || isUploading}
-                          onClick={() => onDownloadCatalogItem(item)}
-                          className="inline-flex items-center gap-1.5 rounded border border-cyan-500/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-                        >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          {isDownloading ? 'Lädt …' : 'Direkt laden'}
-                        </button>
-                      ) : (
+                        {isDownloading && (
+                          <div className="pt-1.5 flex items-center gap-2">
+                            <div className="h-1.5 flex-1 overflow-hidden rounded-sm bg-slate-800">
+                              <div
+                                className="h-full bg-cyan-400 transition-transform duration-150 origin-left"
+                                style={{ transform: `scaleX(${Math.max(0.06, downloadProgress ?? 0.15)})` }}
+                              />
+                            </div>
+                            <span className="font-mono text-[11px] tabular-nums text-cyan-300">
+                              {downloadProgress !== null ? `${Math.round(downloadProgress * 100)}%` : 'Lädt …'}
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
                         <a
-                          href={item.sourceUrl}
+                          href={item.directSf2Url ?? item.sourceUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-500 transition-colors whitespace-nowrap shrink-0"
+                          className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-slate-100 transition-colors whitespace-nowrap shrink-0"
                         >
                           <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                          Quelle öffnen
+                          Link
                         </a>
-                      )}
+
+                        {storedMatch ? (
+                          <button
+                            type="button"
+                            onClick={() => onSelectBank(storedMatch.id)}
+                            className={`inline-flex items-center gap-1 rounded border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                              isActive
+                                ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-cyan-500/60'
+                            }`}
+                          >
+                            {isActive && <Check className="h-3.5 w-3.5" aria-hidden="true" />}
+                            {isActive ? 'Aktiv' : 'Aktivieren'}
+                          </button>
+                        ) : item.directSf2Url ? (
+                          <button
+                            type="button"
+                            disabled={downloadingCatalogId !== null || isUploading}
+                            onClick={() => onDownloadCatalogItem(item)}
+                            className="inline-flex items-center gap-1.5 rounded border border-cyan-500/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                            {isDownloading ? 'Lädt …' : 'Direkt laden'}
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
+                  );
+                })
+              )}
             </div>
           )}
 
@@ -275,7 +357,7 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
 
                 {storedBanks.length === 0 ? (
                   <div className="px-4 py-6 text-center text-xs text-slate-500">
-                    Noch keine .sf2-Dateien offline gespeichert. Lade im Tab „SoundFont-Katalog“ z. B. TimGM6mb oder GeneralUser GS direkt herunter oder wähle oben „Eigene .sf2 hochladen“.
+                    Noch keine .sf2-Dateien offline gespeichert. Lade im Tab „Instrumenten-Katalog“ z. B. TimGM6mb oder GeneralUser GS direkt herunter oder wähle oben „Eigene .sf2 laden“.
                   </div>
                 ) : (
                   storedBanks.map((bank) => {
@@ -325,9 +407,8 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
               </div>
 
               <div className="border-t border-slate-800 pt-3 text-xs text-slate-400 leading-relaxed">
-                <strong className="text-slate-200">Android-APK &amp; CI-Automatik:</strong>{' '}
-                Im enthaltenen GitHub-Actions-Workflow werden TimGM6mb.sf2 (6 MB) und GeneralUser GS SoftSynth v1.44 (31 MB) beim Bauen automatisch in{' '}
-                <span className="font-mono text-slate-300">app/src/main/assets/soundfonts/</span> eingebettet. Große Profi-Bänke wie FluidR3_GM.sf2 (142 MB) oder MuseScore_General.sf2 (206 MB) bleiben außerhalb von Git und werden einmalig direkt auf dem Smartphone dauerhaft gespeichert.
+                <strong className="text-slate-200">Android-App &amp; CI-Automatik:</strong>{' '}
+                TimGM6mb.sf2 (6 MB) und GeneralUser GS v1.44 (31 MB) sind direkt im Android-APK-Build enthalten. Alle weiteren SoundFonts aus dem Instrumenten-Katalog lassen sich auch direkt in der Android-App über den Button <span className="font-mono text-slate-300">SF2 Katalog</span> per Link öffnen oder mit einem Klick nachladen.
               </div>
             </div>
           )}
