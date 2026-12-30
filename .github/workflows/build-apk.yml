@@ -30,7 +30,7 @@ jobs:
       - name: Gradle einrichten & cachen
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '9.0.0'
+          gradle-version: '9.1.0'
 
       - name: MediaPipe HandLandmarker-Modell laden
         run: |

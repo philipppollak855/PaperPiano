@@ -43,45 +43,61 @@ export interface VisualizerTheme {
   bgTop: string;
   bgBottom: string;
   leftPrimary: string;
+  leftEdge: string;
   leftGlow: string;
   rightPrimary: string;
+  rightEdge: string;
   rightGlow: string;
   strikeLine: string;
+  sparkTintLeft: string;
+  sparkTintRight: string;
 }
 
 export const VISUALIZER_THEMES: Record<VisualizerThemeId, VisualizerTheme> = {
   'sapphire-gold': {
     id: 'sapphire-gold',
-    label: 'Saphir & Gold',
-    bgTop: '#05070C',
-    bgBottom: '#0B1120',
-    leftPrimary: '#F59E0B',
-    leftGlow: 'rgba(245, 158, 11, 0.55)',
-    rightPrimary: '#06B6D4',
-    rightGlow: 'rgba(6, 182, 212, 0.58)',
-    strikeLine: '#38BDF8',
+    label: 'Rousseau Eis & Saphir',
+    bgTop: '#010205',
+    bgBottom: '#050811',
+    leftPrimary: '#4B82EE',
+    leftEdge: '#93C5FD',
+    leftGlow: 'rgba(75, 130, 238, 0.72)',
+    rightPrimary: '#BCE4F8',
+    rightEdge: '#F0F9FF',
+    rightGlow: 'rgba(198, 235, 255, 0.85)',
+    strikeLine: '#8FC8FF',
+    sparkTintLeft: '#93C5FD',
+    sparkTintRight: '#E0F2FE',
   },
   'concert-amber': {
     id: 'concert-amber',
-    label: 'Bernstein-Saal',
-    bgTop: '#090705',
-    bgBottom: '#16110B',
+    label: 'Bernstein & Gold',
+    bgTop: '#030201',
+    bgBottom: '#0D0804',
     leftPrimary: '#D97706',
-    leftGlow: 'rgba(217, 119, 6, 0.52)',
-    rightPrimary: '#FDE68A',
-    rightGlow: 'rgba(253, 230, 138, 0.52)',
-    strikeLine: '#F59E0B',
+    leftEdge: '#FCD34D',
+    leftGlow: 'rgba(245, 158, 11, 0.72)',
+    rightPrimary: '#FEF08A',
+    rightEdge: '#FFFBEB',
+    rightGlow: 'rgba(254, 240, 138, 0.84)',
+    strikeLine: '#FBBF24',
+    sparkTintLeft: '#FDBA74',
+    sparkTintRight: '#FEF9C3',
   },
   'aurora-studio': {
     id: 'aurora-studio',
     label: 'Nordlicht',
-    bgTop: '#04090B',
-    bgBottom: '#091820',
+    bgTop: '#010406',
+    bgBottom: '#041016',
     leftPrimary: '#10B981',
-    leftGlow: 'rgba(16, 185, 129, 0.55)',
-    rightPrimary: '#38BDF8',
-    rightGlow: 'rgba(56, 189, 248, 0.58)',
-    strikeLine: '#34D399',
+    leftEdge: '#6EE7B7',
+    leftGlow: 'rgba(16, 185, 129, 0.72)',
+    rightPrimary: '#7DD3FC',
+    rightEdge: '#E0F2FE',
+    rightGlow: 'rgba(125, 211, 252, 0.84)',
+    strikeLine: '#5EEAD4',
+    sparkTintLeft: '#6EE7B7',
+    sparkTintRight: '#BAE6FD',
   },
 };
 
@@ -91,7 +107,7 @@ export function serializePartnerMessage(msg: PartnerMessage): string {
 
 /**
  * Safely parses JSON MIDI events coming from the Android PartnerStreamClient
- * (WebSocket LAN bridge) or another browser tab via BroadcastChannel.
+ * or another browser tab via BroadcastChannel / WSS Relay.
  */
 export function parsePartnerMessage(raw: unknown): PartnerMessage | null {
   try {
@@ -147,61 +163,71 @@ export function parsePartnerMessage(raw: unknown): PartnerMessage | null {
 }
 
 /**
- * Generates a flowing Bach-inspired C-Major Prelude arpeggio sequence for the
- * Partner-Computer Falling Notes concert mode (loops cleanly every 8 bars).
+ * Generates a cinematic Concert Nocturne / Prelude piece spanning bass, flowing mid-register
+ * arpeggios, and soaring upper-octave singing melody notes (like Rousseau / SeeMusic showcases).
  */
 export function buildConcertDemoScore(): { notes: ScheduledNoteEvent[]; loopDurationMs: number } {
-  // 8 harmonic measures (each broken chord arpeggiated twice = 16 sixteenth-note pulses per bar)
-  const bars: readonly (readonly [number, number, number, number, number])[] = [
-    [48, 52, 55, 60, 64], // C major
-    [48, 50, 57, 62, 65], // Dm7/C
-    [47, 50, 55, 62, 65], // G7/B
-    [48, 52, 55, 60, 64], // C major
-    [48, 52, 57, 64, 69], // Am/C
-    [48, 50, 54, 57, 62], // D7/C
-    [47, 50, 55, 62, 67], // G/B
-    [47, 48, 52, 55, 60], // Cmaj7/B
+  // 8 harmonic bars: [bass1, bass2, arp1, arp2, arp3, melodyHigh1, melodyHigh2]
+  const bars: readonly (readonly [number, number, number, number, number, number, number])[] = [
+    [48, 55, 60, 64, 67, 79, 84], // C major
+    [45, 52, 57, 60, 64, 81, 84], // Am7
+    [41, 48, 53, 57, 60, 77, 81], // Fmaj7
+    [43, 50, 55, 59, 62, 79, 83], // G6
+    [48, 55, 60, 64, 67, 84, 88], // Cmaj7
+    [45, 52, 57, 60, 67, 81, 86], // Am9
+    [41, 48, 53, 57, 64, 79, 84], // Fmaj9
+    [43, 50, 55, 59, 65, 79, 83], // G7
   ];
 
-  const stepMs = 195;
+  const stepMs = 185;
   const notes: ScheduledNoteEvent[] = [];
   let nextId = 1;
 
   bars.forEach((chord, barIdx) => {
     const barStart = barIdx * 16 * stepMs;
-    const [b1, b2, m1, m2, t1] = chord;
+    const [b1, b2, a1, a2, a3, mel1, mel2] = chord;
+
+    // Soaring long luminous melody notes in the right hand (high crystal register)
+    notes.push({
+      id: nextId++,
+      midi: mel1,
+      startMs: barStart + stepMs * 1,
+      durationMs: stepMs * 6.8,
+      velocity: 0.88,
+      hand: 'right',
+    });
+    notes.push({
+      id: nextId++,
+      midi: mel2,
+      startMs: barStart + stepMs * 8.5,
+      durationMs: stepMs * 6.5,
+      velocity: 0.92,
+      hand: 'right',
+    });
 
     for (let half = 0; half < 2; half++) {
       const halfStart = barStart + half * 8 * stepMs;
-      // Left hand holds warm bass dyad across the half-bar
-      notes.push({
-        id: nextId++,
-        midi: b1,
-        startMs: halfStart,
-        durationMs: stepMs * 7.6,
-        velocity: 0.72,
-        hand: 'left',
-      });
-      notes.push({
-        id: nextId++,
-        midi: b2,
-        startMs: halfStart + stepMs,
-        durationMs: stepMs * 6.6,
-        velocity: 0.66,
-        hand: 'left',
-      });
-
-      // Right hand sparkling 6-note rising arpeggio
-      const pattern = [m1, m2, t1, m1, m2, t1];
-      pattern.forEach((midi, pIdx) => {
+      // Left hand flowing sapphire arpeggio
+      const leftSeq = [b1, b2, a1, a2, a3, a2, a1, b2];
+      leftSeq.forEach((midi, idx) => {
         notes.push({
           id: nextId++,
           midi,
-          startMs: halfStart + (2 + pIdx) * stepMs,
-          durationMs: stepMs * 1.45,
-          velocity: pIdx === 2 || pIdx === 5 ? 0.84 : 0.68,
-          hand: 'right',
+          startMs: halfStart + idx * stepMs,
+          durationMs: idx === 0 ? stepMs * 2.8 : stepMs * 1.15,
+          velocity: idx === 0 ? 0.82 : 0.64 + (idx % 3) * 0.05,
+          hand: 'left',
         });
+      });
+
+      // Delicate upper-register harmonic bell notes
+      notes.push({
+        id: nextId++,
+        midi: mel1 - 5,
+        startMs: halfStart + stepMs * 5,
+        durationMs: stepMs * 1.5,
+        velocity: 0.72,
+        hand: 'right',
       });
     }
   });

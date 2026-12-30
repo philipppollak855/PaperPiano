@@ -749,21 +749,39 @@ export default function App() {
   const activeNotesLabel = useMemo(() => formatActiveNotes(activeNotes), [activeNotes]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#090C12] text-slate-100">
-      {/* Top Bar Contract: 3 clean zones (Brand — Nav links — 1 Primary Action) */}
-      <header className="no-print flex h-12 shrink-0 items-center justify-between gap-2 sm:gap-6 border-b border-slate-800/90 bg-[#0D1119] px-3 sm:px-6">
-        <span className="text-xs sm:text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap shrink-0">
-          PaperPiano CV
-        </span>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#04060B] text-slate-100">
+      {/* Sleek Modern Studio Header (Brand — Glass Segmented Nav — Primary Action) */}
+      <header className="no-print studio-glass flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-6 border-b border-white/[0.08] px-3 sm:px-6">
+        <div className="flex items-center gap-2.5 shrink-0">
+          {/* Geometric miniature piano keys brand emblem */}
+          <div
+            aria-hidden="true"
+            className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-sky-400/20 to-blue-600/25 border border-sky-400/35 shadow-[0_0_16px_rgba(56,189,248,0.18)]"
+          >
+            <svg viewBox="0 0 20 20" className="h-4 w-4">
+              <rect x="2" y="3" width="16" height="14" rx="2" fill="#E2E8F0" />
+              <line x1="7.3" y1="3" x2="7.3" y2="17" stroke="#0F172A" strokeWidth="0.9" />
+              <line x1="12.7" y1="3" x2="12.7" y2="17" stroke="#0F172A" strokeWidth="0.9" />
+              <rect x="5.4" y="3" width="3.2" height="8.5" rx="0.8" fill="#090C12" />
+              <rect x="11.2" y="3" width="3.2" height="8.5" rx="0.8" fill="#38BDF8" />
+            </svg>
+          </div>
+          <span className="text-xs sm:text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
+            PaperPiano <span className="font-mono text-sky-400 font-semibold">CV</span>
+          </span>
+        </div>
 
-        <nav className="flex items-center gap-2 sm:gap-5 text-[11px] sm:text-xs font-medium" aria-label="Hauptnavigation">
+        <nav
+          className="inline-flex items-center gap-0.5 sm:gap-1 rounded-xl bg-white/[0.04] border border-white/[0.08] p-1 text-[11px] sm:text-xs font-medium"
+          aria-label="Hauptnavigation"
+        >
           <button
             type="button"
             onClick={() => setActiveTab('hud')}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'hud'
-                ? 'text-cyan-400 border-b-2 border-cyan-400'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
             }`}
           >
             <span className="hidden sm:inline">Live-HUD</span>
@@ -772,10 +790,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('partner')}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'partner'
-                ? 'text-cyan-400 border-b-2 border-cyan-400'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'bg-gradient-to-r from-sky-400/25 to-blue-500/25 text-sky-100 border border-sky-400/30 shadow-[0_0_14px_rgba(56,189,248,0.18)]'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
             }`}
           >
             <span className="hidden sm:inline">Partner-PC</span>
@@ -784,10 +802,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('template')}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'template'
-                ? 'text-cyan-400 border-b-2 border-cyan-400'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
             }`}
           >
             <span className="hidden sm:inline">Druckvorlage (mm)</span>
@@ -796,10 +814,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('android')}
-            className={`py-1 transition-colors whitespace-nowrap shrink-0 ${
+            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
               activeTab === 'android'
-                ? 'text-cyan-400 border-b-2 border-cyan-400'
-                : 'text-slate-400 hover:text-slate-100'
+                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
+                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
             }`}
           >
             <span className="hidden sm:inline">Android-Projekt</span>
@@ -810,7 +828,7 @@ export default function App() {
         <button
           type="button"
           onClick={handleDownloadAndroidZip}
-          className="inline-flex items-center gap-1 rounded-md bg-cyan-500 px-2.5 sm:px-3.5 py-1.5 text-[11px] sm:text-xs font-semibold text-slate-950 hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0"
+          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-3 sm:px-4 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(56,189,248,0.25)] hover:brightness-110 transition-all whitespace-nowrap shrink-0"
         >
           <Download className="h-3.5 w-3.5" aria-hidden="true" />
           <span className="hidden sm:inline">Android-ZIP</span>
@@ -821,12 +839,12 @@ export default function App() {
       {/* Main Content Area */}
       {activeTab === 'hud' && (
         <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
-          {/* Module E: Compact Single-Row Control Ribbon */}
+          {/* Modern Studio Glass Control Ribbon */}
           <section
             aria-label="Instrumenten- und Tracking-Steuerung"
-            className="flex flex-wrap xl:flex-nowrap items-center gap-1.5 border-b border-slate-800 bg-[#101520] px-3 sm:px-4 py-1.5"
+            className="studio-glass flex flex-wrap xl:flex-nowrap items-center gap-1.5 border-b border-white/[0.07] px-3 sm:px-5 py-2"
           >
-            {/* Instrument dropdown */}
+            {/* Instrument dropdown & SF2 Library */}
             <div className="flex items-center gap-1.5 shrink-0">
               <label htmlFor="instrument-select" className="sr-only">
                 Instrument wählen
@@ -835,10 +853,10 @@ export default function App() {
                 id="instrument-select"
                 value={selectedPresetId}
                 onChange={(e) => handleSelectPreset(e.target.value)}
-                className="h-8 w-[166px] rounded border border-slate-700 bg-[#090C12] px-2 text-xs font-medium text-slate-100 focus:border-cyan-500 focus:outline-none truncate"
+                className="h-8 w-[164px] rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-slate-100 focus:border-sky-400/60 focus:outline-none truncate"
               >
                 {presets.map((preset) => (
-                  <option key={preset.id} value={preset.id}>
+                  <option key={preset.id} value={preset.id} className="bg-[#0B0F1A] text-slate-100">
                     {preset.label}
                   </option>
                 ))}
@@ -858,24 +876,24 @@ export default function App() {
                   setLibraryError(null);
                   setLibraryOpen(true);
                 }}
-                className="inline-flex h-8 items-center gap-1.5 rounded border border-slate-700 bg-slate-900 px-2 text-xs font-medium text-slate-200 hover:border-cyan-500/60 hover:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-slate-200 hover:border-sky-400/50 hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0"
               >
-                <FolderOpen className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                <FolderOpen className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
                 .sf2 ({storedBanks.length})
               </button>
             </div>
 
-            <div className="h-5 w-px bg-slate-800 hidden xl:block shrink-0" aria-hidden="true" />
+            <div className="h-5 w-px bg-white/[0.08] hidden xl:block shrink-0" aria-hidden="true" />
 
             {/* Calibration & Camera controls */}
             <button
               type="button"
               onClick={handleToggleLock}
               aria-pressed={isLocked}
-              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 isLocked
-                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-emerald-400/50 bg-emerald-400/15 text-emerald-200'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               {isLocked ? (
@@ -889,7 +907,7 @@ export default function App() {
             <button
               type="button"
               onClick={handleAutoArucoReset}
-              className="inline-flex h-8 items-center gap-1 rounded border border-slate-700 bg-slate-900 px-2 text-xs font-medium text-slate-200 hover:border-slate-500 transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex h-8 items-center gap-1 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2.5 text-xs font-medium text-slate-200 hover:bg-white/[0.08] transition-colors whitespace-nowrap shrink-0"
               title="ArUco-Marker IDs 0–3 automatisch zurücksetzen"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -900,10 +918,10 @@ export default function App() {
               type="button"
               onClick={handleToggleCamera}
               aria-pressed={cameraMode === 'webcam'}
-              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 cameraMode === 'webcam'
-                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-sky-400/50 bg-sky-400/15 text-sky-100'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               <Camera className="h-3.5 w-3.5" aria-hidden="true" />
@@ -914,26 +932,26 @@ export default function App() {
               type="button"
               onClick={() => setUltraWideZoom((v) => !v)}
               aria-pressed={ultraWideZoom}
-              className={`h-8 rounded border px-2 font-mono text-xs transition-colors whitespace-nowrap shrink-0 ${
+              className={`h-8 rounded-lg border px-2 font-mono text-xs transition-all whitespace-nowrap shrink-0 ${
                 ultraWideZoom
-                  ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-300'
-                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                  ? 'border-sky-400/45 bg-sky-400/12 text-sky-200'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
               }`}
             >
               {ultraWideZoom ? '0.5x' : '1.0x'}
             </button>
 
-            <div className="h-5 w-px bg-slate-800 hidden xl:block shrink-0" aria-hidden="true" />
+            <div className="h-5 w-px bg-white/[0.08] hidden xl:block shrink-0" aria-hidden="true" />
 
-            {/* Trigger & Pedal toggles */}
+            {/* Trigger, Pedal & 5-Digit Pairing */}
             <button
               type="button"
               onClick={handleToggleMic}
               aria-pressed={micTriggerEnabled}
-              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 micTriggerEnabled
-                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-300'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               {micTriggerEnabled ? (
@@ -948,10 +966,10 @@ export default function App() {
               type="button"
               onClick={handleToggleSustain}
               aria-pressed={sustainEnabled}
-              className={`h-8 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`h-8 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 sustainEnabled
-                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-sky-400/50 bg-sky-400/15 text-sky-100'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               Sustain
@@ -961,10 +979,10 @@ export default function App() {
               type="button"
               onClick={() => setDemoHandsActive((v) => !v)}
               aria-pressed={demoHandsActive}
-              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 demoHandsActive
-                  ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               <Hand className="h-3.5 w-3.5" aria-hidden="true" />
@@ -976,12 +994,12 @@ export default function App() {
               onClick={handleToggleHudPairingCode}
               aria-pressed={hudRelayState !== 'idle' && hudRelayState !== 'error'}
               title="5-stelligen Kopplungs-Code für Partner-PC (Netlify) erzeugen"
-              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
                 hudRelayState === 'connected'
-                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300 font-mono'
+                  ? 'border-emerald-400/50 bg-emerald-400/15 text-emerald-200 font-mono'
                   : hudRelayState === 'waiting_peer' || hudRelayState === 'connecting'
-                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 font-mono'
-                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+                  ? 'border-sky-400/50 bg-sky-400/15 text-sky-100 font-mono'
+                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
               }`}
             >
               <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1017,7 +1035,7 @@ export default function App() {
               </span>
             </div>
 
-            {/* Right-aligned live instrument telemetry (requested in Module E) */}
+            {/* Right-aligned live instrument telemetry */}
             <div className="ml-auto flex items-center gap-2 font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap shrink-0">
               <span title="Kamera-Bildrate">{fps} FPS</span>
               <span className="text-slate-600" aria-hidden="true">·</span>
@@ -1025,7 +1043,7 @@ export default function App() {
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span
                 data-testid="active-notes-readout"
-                className="min-w-[130px] text-right font-semibold text-cyan-300 truncate max-w-[180px]"
+                className="min-w-[120px] text-right font-semibold text-sky-200 truncate max-w-[170px]"
               >
                 {activeNotesLabel}
               </span>
@@ -1036,7 +1054,7 @@ export default function App() {
           {statusNotice && (
             <div
               role="status"
-              className="border-b border-cyan-900/60 bg-cyan-950/50 px-4 py-1.5 text-xs text-cyan-200"
+              className="border-b border-sky-400/20 bg-sky-950/40 px-5 py-1.5 text-xs text-sky-200"
             >
               {statusNotice}
             </div>
@@ -1059,11 +1077,11 @@ export default function App() {
             onFpsSample={setFps}
           />
 
-          {/* Compact Bottom Synth & Audio Controls Bar (Master Volume, Reverb, SF2 Bank, Keyboard Hint) */}
-          <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-slate-800 bg-[#0D1119] px-4 py-2 text-xs text-slate-400">
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
-                <Volume2 className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+          {/* Sleek Studio Bottom Audio Bar */}
+          <footer className="studio-glass flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] px-5 py-2 text-xs text-slate-400">
+            <div className="flex flex-wrap items-center gap-5">
+              <div className="flex items-center gap-2.5">
+                <Volume2 className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
                 <label htmlFor="volume-slider" className="text-[11px] text-slate-400">
                   Master
                 </label>
@@ -1075,14 +1093,14 @@ export default function App() {
                   step={0.05}
                   value={masterVolume}
                   onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
-                  className="studio-slider w-20"
+                  className="studio-slider w-24"
                 />
-                <span className="w-8 font-mono text-[11px] tabular-nums text-slate-300">
+                <span className="w-8 font-mono text-[11px] tabular-nums text-slate-200">
                   {Math.round(masterVolume * 100)}%
                 </span>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 <label htmlFor="reverb-slider" className="text-[11px] text-slate-400">
                   Hall
                 </label>
@@ -1094,9 +1112,9 @@ export default function App() {
                   step={0.05}
                   value={reverbMix}
                   onChange={(e) => handleReverbChange(parseFloat(e.target.value))}
-                  className="studio-slider w-16"
+                  className="studio-slider w-20"
                 />
-                <span className="w-8 font-mono text-[11px] tabular-nums text-slate-300">
+                <span className="w-8 font-mono text-[11px] tabular-nums text-slate-200">
                   {Math.round(reverbMix * 100)}%
                 </span>
               </div>
@@ -1104,7 +1122,7 @@ export default function App() {
               {micTriggerEnabled && (
                 <div className="flex items-center gap-2">
                   <span className="text-[11px] text-amber-300">Mikro-Pegel</span>
-                  <div className="h-1.5 w-20 overflow-hidden rounded-sm bg-slate-800">
+                  <div className="h-1.5 w-20 overflow-hidden rounded-full bg-white/[0.08]">
                     <div
                       className="h-full bg-amber-400 transition-transform duration-75 origin-left"
                       style={{ transform: `scaleX(${Math.max(0.04, micPeakLevel)})` }}
@@ -1115,12 +1133,12 @@ export default function App() {
             </div>
 
             <div className="flex items-center gap-3 text-[11px] text-slate-400">
-              <span>
+              <span className="text-slate-300">
                 Bank: {loadedSf2Name ?? 'Integrierte GM-Engine'}
               </span>
               <span className="hidden sm:inline text-slate-600" aria-hidden="true">·</span>
               <span className="hidden sm:inline">
-                Tasten direkt anklicken oder Tastatur A–L · Leertaste = Sustain
+                Tasten anklicken oder Tastatur A–L · Leertaste = Sustain
               </span>
             </div>
           </footer>

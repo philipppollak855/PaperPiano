@@ -321,9 +321,9 @@ export const PrintableTemplateView: React.FC = () => {
       <div className="no-print flex-1 overflow-y-auto px-4 sm:px-6 py-5">
         <div className="mx-auto max-w-6xl space-y-5">
           {/* Header & Primary Print/Download Actions */}
-          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-4">
+          <div className="flex flex-wrap items-end justify-between gap-4 border-b border-white/[0.08] pb-4">
             <div className="space-y-1">
-              <h1 className="text-xl font-semibold tracking-tight text-slate-100">
+              <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
                 1:1-Druckvorlage nach Wunsch-Länge (mm)
               </h1>
               <p className="text-xs sm:text-sm text-slate-400">
@@ -334,12 +334,12 @@ export const PrintableTemplateView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleDownloadTiledSvgBundle}
-                className="inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-100 hover:border-cyan-500/60 hover:text-cyan-200 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.05] px-4 py-2 text-xs font-medium text-slate-100 hover:border-sky-400/50 hover:bg-white/[0.09] transition-all whitespace-nowrap shrink-0"
               >
                 {layout.tiles.length > 1 ? (
-                  <FolderArchive className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                  <FolderArchive className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
                 ) : (
-                  <Download className="h-3.5 w-3.5 text-cyan-400" aria-hidden="true" />
+                  <Download className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
                 )}
                 {layout.tiles.length > 1
                   ? `${layout.tiles.length}× ${paperFormat} SVG-Seiten (.zip)`
@@ -348,7 +348,7 @@ export const PrintableTemplateView: React.FC = () => {
               <button
                 type="button"
                 onClick={() => window.print()}
-                className="inline-flex items-center gap-2 rounded-md bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-4 py-2 text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(56,189,248,0.24)] hover:brightness-110 transition-all whitespace-nowrap shrink-0"
               >
                 <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                 {layout.tiles.length > 1
@@ -361,7 +361,7 @@ export const PrintableTemplateView: React.FC = () => {
           {/* Millimeter Controls Bar */}
           <section
             aria-label="Druckmaße konfigurieren"
-            className="flex flex-wrap items-center gap-4 rounded-lg border border-slate-800 bg-[#0D1119] px-4 py-3"
+            className="studio-glass flex flex-wrap items-center gap-4 rounded-2xl border border-white/[0.08] px-4 py-3.5"
           >
             <div className="flex items-center gap-2.5">
               <label htmlFor="keyboard-length-mm" className="text-xs font-medium text-slate-200 whitespace-nowrap">
@@ -376,7 +376,7 @@ export const PrintableTemplateView: React.FC = () => {
                 value={lengthInput}
                 onChange={(e) => setLengthInput(e.target.value)}
                 onBlur={() => setLengthInput(String(layout.keyboardLengthMm))}
-                className="h-8 w-24 rounded border border-slate-700 bg-[#090C12] px-2.5 font-mono text-xs tabular-nums text-cyan-300 focus:border-cyan-500 focus:outline-none"
+                className="h-8 w-24 rounded-lg border border-white/[0.1] bg-[#04060B] px-2.5 font-mono text-xs tabular-nums text-sky-200 focus:border-sky-400 focus:outline-none"
               />
               <input
                 type="range"
@@ -390,7 +390,7 @@ export const PrintableTemplateView: React.FC = () => {
               />
             </div>
 
-            <div className="h-5 w-px bg-slate-800 hidden lg:block" aria-hidden="true" />
+            <div className="h-5 w-px bg-white/[0.08] hidden lg:block" aria-hidden="true" />
 
             {/* Quick length presets */}
             <div className="flex flex-wrap items-center gap-1.5">
@@ -401,10 +401,10 @@ export const PrintableTemplateView: React.FC = () => {
                     key={preset.mm}
                     type="button"
                     onClick={() => handleSelectPreset(preset.mm)}
-                    className={`rounded border px-2.5 py-1 text-xs transition-colors whitespace-nowrap shrink-0 ${
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs transition-all whitespace-nowrap shrink-0 ${
                       active
-                        ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 font-medium'
-                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+                        ? 'border-sky-400/50 bg-sky-400/15 text-sky-100 font-medium'
+                        : 'border-white/[0.08] bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'
                     }`}
                   >
                     {preset.label} · {preset.mm} mm
@@ -413,21 +413,21 @@ export const PrintableTemplateView: React.FC = () => {
               })}
             </div>
 
-            <div className="h-5 w-px bg-slate-800 hidden xl:block" aria-hidden="true" />
+            <div className="h-5 w-px bg-white/[0.08] hidden xl:block" aria-hidden="true" />
 
             {/* Printer paper size selector */}
             <div className="flex items-center gap-1.5">
               <span className="text-xs text-slate-400">Druckpapier:</span>
-              <div className="inline-flex rounded border border-slate-700 bg-[#090C12] p-0.5">
+              <div className="inline-flex rounded-lg border border-white/[0.08] bg-white/[0.04] p-0.5">
                 {(['A4', 'A3'] as PaperFormat[]).map((fmt) => (
                   <button
                     key={fmt}
                     type="button"
                     onClick={() => setPaperFormat(fmt)}
                     aria-pressed={paperFormat === fmt}
-                    className={`rounded px-2.5 py-1 font-mono text-xs transition-colors ${
+                    className={`rounded-md px-2.5 py-1 font-mono text-xs transition-all ${
                       paperFormat === fmt
-                        ? 'bg-cyan-500/20 text-cyan-200 font-semibold'
+                        ? 'bg-sky-400/20 text-sky-100 font-semibold'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
@@ -446,19 +446,19 @@ export const PrintableTemplateView: React.FC = () => {
               <span className="text-slate-600" aria-hidden="true">·</span>
               <span>Blattmaß: {layout.totalWidthMm} × {layout.totalHeightMm} mm</span>
               <span className="text-slate-600" aria-hidden="true">·</span>
-              <span className="text-cyan-300 font-semibold">
+              <span className="text-sky-300 font-semibold">
                 {layout.tiles.length} {layout.tiles.length === 1 ? 'Seite' : 'Seiten'} ({paperFormat})
               </span>
             </div>
           </section>
 
           {/* Scaled Full-Width Vector Preview */}
-          <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-4 flex justify-center overflow-x-auto">
+          <div className="studio-glass rounded-2xl border border-white/[0.08] p-5 flex justify-center overflow-x-auto">
             <svg
               ref={svgRef}
               xmlns="http://www.w3.org/2000/svg"
               viewBox={`0 0 ${layout.totalWidthMm} ${layout.totalHeightMm}`}
-              className="max-h-[48vh] w-full rounded border border-slate-700 bg-white shadow-sm"
+              className="max-h-[48vh] w-full rounded-xl border border-white/10 bg-white shadow-xl"
               role="img"
               aria-label={`Druckbare 61-Tasten-Klaviatur mit ${layout.keyboardLengthMm} mm Länge und ArUco-Markern`}
             >
@@ -470,31 +470,31 @@ export const PrintableTemplateView: React.FC = () => {
           {layout.tiles.length > 1 && (
             <section
               aria-label="Einzelne SVG-Druckseiten herunterladen"
-              className="rounded-lg border border-slate-800 bg-[#0D1119] px-4 py-3 space-y-2.5"
+              className="studio-glass rounded-2xl border border-white/[0.08] px-4 py-3.5 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-medium text-slate-200">
+                <div className="text-xs font-medium text-slate-100">
                   Einzelne 1:1-SVG-Dateien zum Zusammenkleben ({layout.tiles.length}× {paperFormat} Querformat · {layout.overlapMm} mm Kleberand)
                 </div>
                 <button
                   type="button"
                   onClick={handleDownloadFullPlotterSvg}
-                  className="text-[11px] font-mono text-slate-400 hover:text-cyan-300 underline underline-offset-2 transition-colors"
+                  className="text-[11px] font-mono text-slate-400 hover:text-sky-300 underline underline-offset-2 transition-colors"
                 >
                   Oder Gesamt-SVG für Plotter ({layout.totalWidthMm} mm)
                 </button>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                 {layout.tiles.map((tile) => (
                   <button
                     key={tile.index}
                     type="button"
                     onClick={() => handleDownloadSingleTileSvg(tile)}
-                    className="flex items-center justify-between gap-2 rounded border border-slate-700/90 bg-[#090C12] px-3 py-2 text-left hover:border-cyan-500/60 hover:bg-slate-900 transition-colors"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-2.5 text-left hover:border-sky-400/50 hover:bg-white/[0.07] transition-all"
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100">
-                        <FileCode2 className="h-3.5 w-3.5 text-cyan-400 shrink-0" aria-hidden="true" />
+                      <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                        <FileCode2 className="h-3.5 w-3.5 text-sky-300 shrink-0" aria-hidden="true" />
                         Seite {tile.index + 1} von {tile.total} (.svg)
                       </div>
                       <div className="mt-0.5 font-mono text-[11px] tabular-nums text-slate-400">
