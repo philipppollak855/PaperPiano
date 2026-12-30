@@ -1,0 +1,6 @@
+{
+  "name": "PaperPiano CV",
+  "description": "Offline-fähige 61-Tasten Computer-Vision-Klaviatur mit ArUco-Homography, SoundFont-Engine und nativem Android-Projekt.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": []
+}

@@ -1,0 +1,331 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  KEYBOARD_61,
+  WHITE_KEYS_61,
+  BLACK_KEYS_61,
+  MIDI_MIN,
+  MIDI_MAX,
+  hitTestKeyboard61,
+  midiToNoteName,
+  formatActiveNotes,
+} from './keyboardGeometry';
+import {
+  computeUnitToQuadHomography,
+  invertHomography,
+  applyHomography,
+  isValidConvexQuad,
+  DEFAULT_NORMALIZED_QUAD,
+  type QuadCorners,
+} from './homography';
+import { HybridTapDetector } from './tapDetector';
+import { parseSoundFont2 } from './sf2Parser';
+import { buildZipArchive, crc32 } from './zipBuilder';
+import { buildAllTileSvgFiles, computePrintLayout } from './printLayout';
+import {
+  buildConcertDemoScore,
+  computeFallingNoteRectY,
+  parsePartnerMessage,
+  serializePartnerMessage,
+} from './partnerVisualizer';
+
+test('buildAllTileSvgFiles generates separate 1:1 mm paper-sized SVG files per sheet (e.g. 2x A3)', () => {
+  const layout600A3 = computePrintLayout(600, 'A3');
+  assert.equal(layout600A3.tiles.length, 2);
+  // Consecutive sheets must overlap by exactly overlapMm (12 mm) for millimeter-accurate gluing
+  const tile0End = layout600A3.tiles[0].xOffsetMm + layout600A3.tiles[0].sliceWidthMm;
+  assert.equal(tile0End - layout600A3.tiles[1].xOffsetMm, layout600A3.overlapMm);
+  assert.equal(
+    layout600A3.tiles[1].xOffsetMm + layout600A3.tiles[1].sliceWidthMm,
+    layout600A3.totalWidthMm
+  );
+
+  const files = buildAllTileSvgFiles(layout600A3, '<rect x="0" y="0" width="600" height="120" />');
+  assert.equal(files.length, 2);
+  assert.equal(files[0].fileName, 'PaperPiano-61Tasten-600mm-A3-Seite-1-von-2.svg');
+  assert.equal(files[1].fileName, 'PaperPiano-61Tasten-600mm-A3-Seite-2-von-2.svg');
+
+  // Both files must have exact physical A3 landscape paper dimensions (420mm x 297mm)
+  for (const f of files) {
+    assert.ok(f.svgContent.includes('width="420mm" height="297mm"'));
+    assert.ok(f.svgContent.includes('clipPath'));
+    assert.ok(f.svgContent.includes('Kleberand'));
+  }
+  assert.ok(files[0].svgContent.includes('Seite 2 hier aufkleben'));
+  assert.ok(files[1].svgContent.includes('an Seite 1 anlegen'));
+
+  // Single-sheet 348mm A3 produces 1 standalone file without multi-page suffix
+  const layout348A3 = computePrintLayout(348, 'A3');
+  const singleFiles = buildAllTileSvgFiles(layout348A3, '<rect />');
+  assert.equal(singleFiles.length, 1);
+  assert.equal(singleFiles[0].fileName, 'PaperPiano-61Tasten-348mm-A3.svg');
+});
+
+test('partnerVisualizer parses MIDI LAN messages and projects falling notes accurately', () => {
+  const encoded = serializePartnerMessage({
+    type: 'noteOn',
+    midi: 60,
+    velocity: 0.85,
+    timestampMs: 1000,
+  });
+  const parsed = parsePartnerMessage(encoded);
+  assert.deepEqual(parsed, { type: 'noteOn', midi: 60, velocity: 0.85, timestampMs: 1000 });
+  assert.equal(parsePartnerMessage('{"type":"noteOn","midi":200}'), null);
+  assert.equal(parsePartnerMessage('invalid-json'), null);
+
+  const score = buildConcertDemoScore();
+  assert.ok(score.notes.length >= 64);
+  assert.ok(score.loopDurationMs > 10000);
+
+  // Note starting at 1000ms, duration 500ms, lookahead 2000ms, strikeY = 400
+  const approaching = computeFallingNoteRectY(1000, 500, 0, 400, 2000);
+  assert.ok(approaching);
+  assert.equal(approaching.isStriking, false);
+  assert.equal(approaching.yBottom, 200);
+  assert.equal(approaching.yTop, 100);
+
+  // At playhead 1200ms, note is actively striking the keybed
+  const striking = computeFallingNoteRectY(1000, 500, 1200, 400, 2000);
+  assert.ok(striking);
+  assert.equal(striking.isStriking, true);
+  assert.equal(striking.yBottom, 400);
+});
+
+test('computePrintLayout produces exact mm key width and single/multi-page A4/A3 tiles', () => {
+  // Single A3 sheet at 348mm fits on 1 tile
+  const a3Compact = computePrintLayout(348, 'A3');
+  assert.equal(a3Compact.keyboardLengthMm, 348);
+  assert.ok(Math.abs(a3Compact.whiteKeyWidthMm - 348 / 36) < 1e-6);
+  assert.equal(a3Compact.tiles.length, 1);
+
+  // Real grand piano scale 846mm -> 23.5mm white key width, tiles cleanly across A4 sheets
+  const grandA4 = computePrintLayout(846, 'A4');
+  assert.equal(grandA4.keyboardLengthMm, 846);
+  assert.ok(Math.abs(grandA4.whiteKeyWidthMm - 23.5) < 1e-6);
+  assert.ok(grandA4.tiles.length >= 4, `Expected >= 4 A4 tiles, got ${grandA4.tiles.length}`);
+  // Final tile reaches the right edge of totalWidthMm
+  const lastTile = grandA4.tiles[grandA4.tiles.length - 1];
+  assert.ok(lastTile.xOffsetMm + lastTile.sliceWidthMm >= grandA4.totalWidthMm - 0.5);
+
+  // Clamping out-of-range values
+  assert.equal(computePrintLayout(50, 'A4').keyboardLengthMm, 200);
+  assert.equal(computePrintLayout(5000, 'A3').keyboardLengthMm, 1200);
+});
+
+test('61-key geometry covers C2 (36) to C7 (96) with 36 white and 25 black keys', () => {
+  assert.equal(KEYBOARD_61.length, 61);
+  assert.equal(WHITE_KEYS_61.length, 36);
+  assert.equal(BLACK_KEYS_61.length, 25);
+  assert.equal(KEYBOARD_61[0].midi, MIDI_MIN);
+  assert.equal(KEYBOARD_61[0].name, 'C2');
+  assert.equal(KEYBOARD_61[KEYBOARD_61.length - 1].midi, MIDI_MAX);
+  assert.equal(KEYBOARD_61[KEYBOARD_61.length - 1].name, 'C7');
+  assert.equal(midiToNoteName(60), 'C4');
+  assert.equal(midiToNoteName(61), 'C#4');
+});
+
+test('hitTestKeyboard61 gives black keys higher priority in upper half and white keys in lower half', () => {
+  // C#4 (MIDI 61) sits between C4 (white index 14) and D4 (white index 15)
+  const cSharp4 = BLACK_KEYS_61.find((k) => k.midi === 61);
+  assert.ok(cSharp4, 'C#4 must exist');
+  const midU = (cSharp4.u0 + cSharp4.u1) / 2;
+
+  const upperHit = hitTestKeyboard61(midU, 0.30);
+  assert.equal(upperHit?.midi, 61);
+
+  const lowerHit = hitTestKeyboard61(midU, 0.85);
+  assert.ok(lowerHit && !lowerHit.isBlack, 'Lower half must hit a white key');
+  assert.ok(lowerHit.midi === 60 || lowerHit.midi === 62);
+
+  assert.equal(hitTestKeyboard61(-0.1, 0.5), null);
+  assert.equal(hitTestKeyboard61(0.5, 1.2), null);
+});
+
+test('formatActiveNotes sorts ascending and formats chords cleanly', () => {
+  assert.equal(formatActiveNotes([]), '—');
+  assert.equal(formatActiveNotes([67, 60, 64, 60]), 'C4 + E4 + G4');
+});
+
+test('3x3 projective homography maps unit square to tilted quad and round-trips via inverse', () => {
+  const quad: QuadCorners = [
+    { x: 120, y: 200 },
+    { x: 1180, y: 220 },
+    { x: 1260, y: 720 },
+    { x: 60, y: 700 },
+  ];
+  assert.equal(isValidConvexQuad(quad), true);
+  assert.equal(isValidConvexQuad(DEFAULT_NORMALIZED_QUAD), true);
+
+  const H = computeUnitToQuadHomography(quad);
+  assert.ok(H, 'Homography matrix must be solvable');
+  const Hinv = invertHomography(H);
+  assert.ok(Hinv, 'Inverse homography must exist');
+
+  const testPoints = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
+    { x: 0.42, y: 0.35 },
+    { x: 0.83, y: 0.77 },
+  ];
+
+  for (const pt of testPoints) {
+    const projected = applyHomography(H, pt);
+    const recovered = applyHomography(Hinv, projected);
+    assert.ok(Math.abs(recovered.x - pt.x) < 1e-5, `u mismatch: ${recovered.x} vs ${pt.x}`);
+    assert.ok(Math.abs(recovered.y - pt.y) < 1e-5, `v mismatch: ${recovered.y} vs ${pt.y}`);
+  }
+});
+
+test('HybridTapDetector triggers on downward impulse, enforces 40ms debounce, and respects sustain', () => {
+  const detector = new HybridTapDetector({
+    sensitivity: 0.7,
+    debounceMs: 40,
+    maxPolyphony: 10,
+    micTriggerEnabled: false,
+    sustainEnabled: false,
+  });
+
+  // C4 white key center u ~ 14.5 / 36
+  const uC4 = 14.5 / 36;
+  const vLower = 0.82;
+
+  // Frame 0: hovering above paper
+  assert.deepEqual(
+    detector.processFrame([{ id: 1, u: uC4, v: vLower, z: 0.45, timestampMs: 100 }]),
+    []
+  );
+
+  // Frame 1: swift downward tap onto paper
+  const strikeEvents = detector.processFrame([
+    { id: 1, u: uC4, v: vLower, z: 0.04, timestampMs: 120 },
+  ]);
+  assert.equal(strikeEvents.length, 1);
+  assert.equal(strikeEvents[0].type, 'noteOn');
+  assert.equal(strikeEvents[0].midi, 60);
+  assert.equal(strikeEvents[0].source, 'visual');
+
+  // Frame 2: lifting finger triggers noteOff
+  const liftEvents = detector.processFrame([
+    { id: 1, u: uC4, v: vLower, z: 0.35, timestampMs: 140 },
+  ]);
+  assert.equal(liftEvents.length, 1);
+  assert.equal(liftEvents[0].type, 'noteOff');
+  assert.equal(liftEvents[0].midi, 60);
+
+  // Frame 3: bounce within 40ms debounce (150 - 120 = 30ms < 40ms) is ignored
+  const bounceEvents = detector.processFrame([
+    { id: 1, u: uC4, v: vLower, z: 0.03, timestampMs: 150 },
+  ]);
+  assert.equal(bounceEvents.length, 0);
+
+  // Frame 4: enable sustain, tap again after debounce, then lift -> note stays held until sustain off
+  detector.updateConfig({ sustainEnabled: true });
+  detector.processFrame([{ id: 1, u: uC4, v: vLower, z: 0.40, timestampMs: 170 }]);
+  const secondStrike = detector.processFrame([
+    { id: 1, u: uC4, v: vLower, z: 0.02, timestampMs: 195 },
+  ]);
+  assert.equal(secondStrike[0]?.type, 'noteOn');
+
+  const liftWhileSustained = detector.processFrame([
+    { id: 1, u: uC4, v: vLower, z: 0.42, timestampMs: 220 },
+  ]);
+  assert.equal(liftWhileSustained.length, 0);
+  assert.deepEqual(detector.getActiveNotes(), [60]);
+
+  const releaseSustain = detector.updateConfig({ sustainEnabled: false });
+  assert.equal(releaseSustain.length, 1);
+  assert.equal(releaseSustain[0].type, 'noteOff');
+  assert.equal(releaseSustain[0].midi, 60);
+});
+
+test('parseSoundFont2 parses valid RIFF/sfbk buffer and rejects invalid inputs', () => {
+  assert.throws(() => parseSoundFont2(new ArrayBuffer(8)), /Ungültige SF2-Datei/);
+
+  // Build minimal valid RIFF sfbk buffer with INFO/INAM, sdta/smpl, and pdta/phdr + shdr
+  const writeStr = (buf: Uint8Array, offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) buf[offset + i] = str.charCodeAt(i);
+  };
+
+  const makeChunk = (id: string, payload: Uint8Array): Uint8Array => {
+    const pad = payload.length & 1;
+    const out = new Uint8Array(8 + payload.length + pad);
+    writeStr(out, 0, id);
+    new DataView(out.buffer).setUint32(4, payload.length, true);
+    out.set(payload, 8);
+    return out;
+  };
+
+  const makeList = (listType: string, chunks: Uint8Array[]): Uint8Array => {
+    const bodyLen = 4 + chunks.reduce((s, c) => s + c.length, 0);
+    const body = new Uint8Array(bodyLen);
+    writeStr(body, 0, listType);
+    let cursor = 4;
+    for (const c of chunks) {
+      body.set(c, cursor);
+      cursor += c.length;
+    }
+    return makeChunk('LIST', body);
+  };
+
+  const inamBytes = new TextEncoder().encode('Test Grand\0');
+  const infoList = makeList('INFO', [makeChunk('INAM', inamBytes)]);
+
+  const smplBytes = new Uint8Array(64);
+  new DataView(smplBytes.buffer).setInt16(0, 16384, true);
+  const sdtaList = makeList('sdta', [makeChunk('smpl', smplBytes)]);
+
+  // 2 phdr records (1 preset + EOP) = 76 bytes
+  const phdr = new Uint8Array(76);
+  writeStr(phdr, 0, 'Konzertfluegel');
+  const phdrView = new DataView(phdr.buffer);
+  phdrView.setUint16(20, 0, true); // preset 0
+  phdrView.setUint16(22, 0, true); // bank 0
+  writeStr(phdr, 38, 'EOP');
+
+  // 2 shdr records (1 sample + EOS) = 92 bytes
+  const shdr = new Uint8Array(92);
+  writeStr(shdr, 0, 'PianoC4');
+  const shdrView = new DataView(shdr.buffer);
+  shdrView.setUint32(20, 0, true);
+  shdrView.setUint32(24, 32, true);
+  shdrView.setUint32(36, 44100, true);
+  shdrView.setUint8(40, 60);
+  writeStr(shdr, 46, 'EOS');
+
+  const pdtaList = makeList('pdta', [makeChunk('phdr', phdr), makeChunk('shdr', shdr)]);
+
+  const bodyLen = 4 + infoList.length + sdtaList.length + pdtaList.length;
+  const riff = new Uint8Array(8 + bodyLen);
+  writeStr(riff, 0, 'RIFF');
+  new DataView(riff.buffer).setUint32(4, bodyLen, true);
+  writeStr(riff, 8, 'sfbk');
+  let p = 12;
+  riff.set(infoList, p); p += infoList.length;
+  riff.set(sdtaList, p); p += sdtaList.length;
+  riff.set(pdtaList, p);
+
+  const parsed = parseSoundFont2(riff.buffer, 'Fallback.sf2');
+  assert.equal(parsed.name, 'Test Grand');
+  assert.equal(parsed.presets.length, 1);
+  assert.equal(parsed.presets[0].name, 'Konzertfluegel');
+  assert.equal(parsed.samples.length, 1);
+  assert.equal(parsed.samples[0].originalPitch, 60);
+  assert.ok(Math.abs(parsed.pcmSamples[0] - 0.5) < 1e-4);
+});
+
+test('buildZipArchive produces valid PKZIP signature and CRC32 matches IEEE standard', () => {
+  assert.equal(crc32(new TextEncoder().encode('123456789')), 0xcbf43926);
+
+  const zip = buildZipArchive([
+    { path: 'gradlew', content: '#!/bin/sh\necho ok\n', executable: true },
+    { path: 'app/build.gradle.kts', content: 'plugins { id("com.android.application") }\n' },
+  ]);
+
+  const view = new DataView(zip.buffer);
+  assert.equal(view.getUint32(0, true), 0x04034b50); // PK\x03\x04
+  // End of central directory at zip.length - 22
+  assert.equal(view.getUint32(zip.length - 22, true), 0x06054b50); // PK\x05\x06
+  assert.equal(view.getUint16(zip.length - 12, true), 2); // 2 entries
+});

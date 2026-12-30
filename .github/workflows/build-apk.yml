@@ -1,0 +1,67 @@
+name: Build PaperPiano Android APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+    inputs:
+      bundle_generaluser:
+        description: 'GeneralUser GS SoftSynth v1.44 (~31 MB) zusätzlich in APK einbinden'
+        required: false
+        default: 'true'
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Java einrichten (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Gradle einrichten & cachen
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.0.0'
+
+      - name: MediaPipe HandLandmarker-Modell laden
+        run: |
+          mkdir -p app/src/main/assets/soundfonts
+          curl -fL -o app/src/main/assets/hand_landmarker.task \
+            https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task
+
+      - name: Standard-SoundFont TimGM6mb.sf2 (6 MB) & optional GeneralUser GS v1.44 laden
+        run: |
+          mkdir -p app/src/main/assets/soundfonts
+          curl -fsSL -o app/src/main/assets/soundfonts/TimGM6mb.sf2 \
+            https://raw.githubusercontent.com/craffel/pretty-midi/main/TimGM6mb.sf2 || true
+          if [ "${{ github.event.inputs.bundle_generaluser || 'true' }}" = "true" ]; then
+            curl -fsSL -o app/src/main/assets/soundfonts/GeneralUser_GS_SoftSynth_v1.44.sf2 \
+              https://raw.githubusercontent.com/ibireme/SF2Piano/master/TestSF2/GeneralUser_GS_SoftSynth_v1.44.sf2 || true
+          fi
+
+      - name: Offizielles TinySoundFont tsf.h aktualisieren (Fallback: lokal gebündelt)
+        run: |
+          curl -fsSL -o app/src/main/cpp/tsf.h.tmp \
+            https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h \
+            && mv app/src/main/cpp/tsf.h.tmp app/src/main/cpp/tsf.h \
+            || rm -f app/src/main/cpp/tsf.h.tmp
+
+      - name: Debug-APK bauen (ohne Keystore sofort installierbar)
+        run: |
+          gradle assembleDebug --no-daemon
+
+      - name: APK direkt (ungezippt) als Artifact hochladen
+        uses: actions/upload-artifact@v7
+        with:
+          path: app/build/outputs/apk/debug/app-debug.apk
+          archive: false
+          if-no-files-found: error
