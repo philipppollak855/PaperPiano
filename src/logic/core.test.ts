@@ -28,6 +28,60 @@ import {
   parsePartnerMessage,
   serializePartnerMessage,
 } from './partnerVisualizer';
+import {
+  buildMqttConnectPacket,
+  buildMqttPublishPacket,
+  buildMqttSubscribePacket,
+  decodeMqttPackets,
+  generatePairingCode,
+  getRoomTopic,
+  isValidPairingCode,
+  parseRelayEnvelope,
+  sanitizePairingCode,
+} from './partnerRelay';
+
+test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and handles handshake envelopes', () => {
+  const code = generatePairingCode();
+  assert.equal(isValidPairingCode(code), true);
+  assert.equal(sanitizePairingCode(' 48-29199 '), '48291');
+  assert.equal(isValidPairingCode('1234'), false);
+  assert.equal(getRoomTopic('48291'), 'paperpiano/v1/room/48291');
+
+  const conn = buildMqttConnectPacket('pp_test_1', 45);
+  assert.equal(conn[0], 0x10);
+  const sub = buildMqttSubscribePacket(1, 'paperpiano/v1/room/48291');
+  assert.equal(sub[0], 0x82);
+
+  const handshakeJson = JSON.stringify({
+    type: 'hello',
+    role: 'android',
+    code: '48291',
+    senderId: 'pp_android_1',
+    timestampMs: 12345,
+  });
+  const pub = buildMqttPublishPacket('paperpiano/v1/room/48291', handshakeJson);
+  const decoded = decodeMqttPackets(pub);
+  assert.equal(decoded.publishes.length, 1);
+  assert.equal(decoded.publishes[0].topic, 'paperpiano/v1/room/48291');
+
+  // Remote sender passes; own echo is ignored
+  const env = parseRelayEnvelope(decoded.publishes[0].payload, 'pp_pc_99');
+  assert.ok(env && env.kind === 'handshake');
+  assert.equal(env.payload.role, 'android');
+  assert.equal(parseRelayEnvelope(decoded.publishes[0].payload, 'pp_android_1'), null);
+
+  // MIDI noteOn inside relay envelope decodes properly
+  const noteJson = JSON.stringify({
+    type: 'noteOn',
+    midi: 64,
+    velocity: 0.9,
+    senderId: 'pp_android_1',
+    timestampMs: 2000,
+  });
+  const noteEnv = parseRelayEnvelope(noteJson, 'pp_pc_99');
+  assert.ok(noteEnv && noteEnv.kind === 'midi' && noteEnv.message.type === 'noteOn');
+  assert.equal(noteEnv.message.midi, 64);
+});
 
 test('buildAllTileSvgFiles generates separate 1:1 mm paper-sized SVG files per sheet (e.g. 2x A3)', () => {
   const layout600A3 = computePrintLayout(600, 'A3');

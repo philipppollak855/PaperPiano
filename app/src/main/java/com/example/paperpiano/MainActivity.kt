@@ -22,6 +22,7 @@ import com.example.paperpiano.camera.CameraPipeline
 import com.example.paperpiano.logic.FingerKeyboardSample
 import com.example.paperpiano.logic.KeyboardMapper
 import com.example.paperpiano.logic.NoteEvent
+import com.example.paperpiano.network.PartnerLinkState
 import com.example.paperpiano.network.PartnerStreamClient
 import com.example.paperpiano.ui.PaperPianoHud
 import com.example.paperpiano.vision.ArucoHomography
@@ -52,6 +53,8 @@ class MainActivity : ComponentActivity() {
     private var activeMidiNotes by mutableStateOf<Set<Int>>(emptySet())
     private var latestFingertips by mutableStateOf<List<FingertipPoint>>(emptyList())
     private var quadCorners by mutableStateOf<List<com.example.paperpiano.vision.Point2f>>(emptyList())
+    private var partnerLinkState by mutableStateOf(PartnerLinkState.IDLE)
+    private var partnerCode by mutableStateOf("")
 
     private var frameCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
@@ -199,6 +202,22 @@ class MainActivity : ComponentActivity() {
                     quadCorners = arucoHomography.corners
                 },
                 fingertips = latestFingertips,
+                partnerLinkState = partnerLinkState,
+                partnerCode = partnerCode,
+                onTogglePartnerLink = {
+                    if (partnerLinkState == PartnerLinkState.IDLE || partnerLinkState == PartnerLinkState.ERROR) {
+                        partnerStream.startPairing(lifecycleScope) { state, code ->
+                            runOnUiThread {
+                                partnerLinkState = state
+                                partnerCode = code
+                            }
+                        }
+                    } else {
+                        partnerStream.disconnect()
+                        partnerLinkState = PartnerLinkState.IDLE
+                        partnerCode = ""
+                    }
+                },
             ) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),

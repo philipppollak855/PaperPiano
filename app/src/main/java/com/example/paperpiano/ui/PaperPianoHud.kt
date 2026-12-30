@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.paperpiano.audio.SoundFontPreset
 import com.example.paperpiano.logic.KeySpec
+import com.example.paperpiano.network.PartnerLinkState
 import com.example.paperpiano.vision.FingertipPoint
 import com.example.paperpiano.vision.Point2f
 
@@ -50,6 +51,9 @@ fun PaperPianoHud(
     quadCorners: List<Point2f>,
     onDragCorner: (Int, Point2f) -> Unit,
     fingertips: List<FingertipPoint>,
+    partnerLinkState: PartnerLinkState,
+    partnerCode: String,
+    onTogglePartnerLink: () -> Unit,
     cameraPreview: @Composable BoxScope.() -> Unit,
 ) {
     var presetMenuOpen by remember { mutableStateOf(false) }
@@ -190,11 +194,26 @@ fun PaperPianoHud(
                 Text("Sustain", fontSize = 12.sp)
             })
 
+            FilterChip(
+                selected = partnerLinkState != PartnerLinkState.IDLE,
+                onClick = onTogglePartnerLink,
+                label = {
+                    val text = when (partnerLinkState) {
+                        PartnerLinkState.IDLE -> "Partner-PC"
+                        PartnerLinkState.CONNECTING -> "Code …"
+                        PartnerLinkState.WAITING_PC -> "Code $partnerCode"
+                        PartnerLinkState.PAIRED -> "PC ✓ $partnerCode"
+                        PartnerLinkState.ERROR -> "PC Fehler"
+                    }
+                    Text(text, fontSize = 12.sp, maxLines = 1)
+                },
+            )
+
             Slider(
                 value = sensitivity,
                 onValueChange = onSensitivityChange,
                 valueRange = 0.1f..1.0f,
-                modifier = Modifier.width(100.dp),
+                modifier = Modifier.width(88.dp),
             )
 
             Spacer(modifier = Modifier.weight(1f))

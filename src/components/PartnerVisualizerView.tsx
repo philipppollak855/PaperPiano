@@ -23,12 +23,17 @@ import {
   VISUALIZER_THEMES,
   buildConcertDemoScore,
   computeFallingNoteRectY,
-  parsePartnerMessage,
   type LiveRibbonNote,
   type PartnerMessage,
   type VisualSpark,
   type VisualizerThemeId,
 } from '../logic/partnerVisualizer';
+import {
+  PartnerWssRelayClient,
+  isValidPairingCode,
+  sanitizePairingCode,
+  type RelayConnectionState,
+} from '../logic/partnerRelay';
 
 export interface PartnerVisualizerViewProps {
   presets: InstrumentPreset[];
@@ -52,7 +57,6 @@ export interface PartnerVisualizerViewProps {
 }
 
 type VisualizerMode = 'falling' | 'live';
-type LanStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
 const LOOKAHEAD_MS = 2600;
 const RIBBON_SPEED_PX_PER_MS = 0.24;
@@ -173,10 +177,17 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const [mode, setMode] = useState<VisualizerMode>('falling');
   const [themeId, setThemeId] = useState<VisualizerThemeId>('sapphire-gold');
   const [demoPlaying, setDemoPlaying] = useState<boolean>(false);
-  const [lanPanelOpen, setLanPanelOpen] = useState<boolean>(false);
-  const [wsUrl, setWsUrl] = useState<string>('ws://192.168.1.42:8765');
-  const [lanStatus, setLanStatus] = useState<LanStatus>('idle');
-  const [lanMessageCount, setLanMessageCount] = useState<number>(0);
+  const [pairingPanelOpen, setPairingPanelOpen] = useState<boolean>(false);
+  const [pairingCodeInput, setPairingCodeInput] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const param = new URLSearchParams(window.location.search).get('code');
+      if (param) return sanitizePairingCode(param);
+    }
+    return '';
+  });
+  const [relayStatus, setRelayStatus] = useState<RelayConnectionState>('idle');
+  const [pairedPeerLabel, setPairedPeerLabel] = useState<string>('');
+  const [relayMessageCount, setRelayMessageCount] = useState<number>(0);
   const [activeDisplayNotes, setActiveDisplayNotes] = useState<Set<number>>(
     () => new Set([48, 52, 64])
   );
@@ -204,7 +215,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const sparksRef = useRef<VisualSpark[]>([]);
   const pointerKeyRef = useRef<Map<number, number>>(new Map());
   const rafIdRef = useRef<number>(0);
-  const wsRef = useRef<WebSocket | null>(null);
+  const relayRef = useRef<PartnerWssRelayClient | null>(null);
   const lastActiveSummaryRef = useRef<string>('');
 
   const spawnSparks = useCallback((midi: number, velocity: number, hand: 'left' | 'right') => {
@@ -760,7 +771,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     }
   }, [themeId, mode, demoPlaying, renderFrame]);
 
-  // Cleanup RAF & WebSocket on unmount
+  // Cleanup RAF & WSS relay on unmount
   useEffect(() => {
     return () => {
       if (rafIdRef.current !== 0) {
@@ -772,8 +783,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         if (ev) onStopNote(ev.midi);
       }
       activeDemoNoteIdsRef.current.clear();
-      wsRef.current?.close();
-      wsRef.current = null;
+      relayRef.current?.disconnect();
+      relayRef.current = null;
     };
   }, [demoScore, onStopNote]);
 
@@ -883,39 +894,67 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     }
   };
 
-  // WebSocket LAN Bridge connect / disconnect
-  const handleToggleLanConnect = () => {
-    if (lanStatus === 'connected' || lanStatus === 'connecting') {
-      wsRef.current?.close();
-      wsRef.current = null;
-      setLanStatus('idle');
+  // 5-Digit Pairing Code WSS Handshake (HTTPS / Netlify compatible)
+  const connectWithCode = useCallback(
+    (codeToConnect: string) => {
+      const clean = sanitizePairingCode(codeToConnect);
+      if (!isValidPairingCode(clean)) return;
+
+      relayRef.current?.disconnect();
+      const client = new PartnerWssRelayClient('partner_pc', {
+        onStateChange: (nextState, peerLabel) => {
+          setRelayStatus(nextState);
+          if (peerLabel) setPairedPeerLabel(peerLabel);
+          if (nextState === 'connected') {
+            setDemoPlaying(false);
+            demoPlayingRef.current = false;
+            setMode('live');
+            modeRef.current = 'live';
+          }
+        },
+        onMidiMessage: (msg) => {
+          setRelayMessageCount((c) => c + 1);
+          if (modeRef.current !== 'live') {
+            setDemoPlaying(false);
+            demoPlayingRef.current = false;
+            setMode('live');
+            modeRef.current = 'live';
+          }
+          handleExternalPartnerMessage(msg);
+        },
+      });
+      relayRef.current = client;
+      client.connect(clean);
+    },
+    [handleExternalPartnerMessage]
+  );
+
+  // Auto-pair if opened via ?mode=partner&code=12345
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const param = new URLSearchParams(window.location.search).get('code');
+    if (param) {
+      const clean = sanitizePairingCode(param);
+      if (isValidPairingCode(clean)) {
+        setPairingPanelOpen(true);
+        connectWithCode(clean);
+      }
+    }
+  }, [connectWithCode]);
+
+  const handleToggleCodePairing = () => {
+    if (
+      relayStatus === 'connected' ||
+      relayStatus === 'waiting_peer' ||
+      relayStatus === 'connecting'
+    ) {
+      relayRef.current?.disconnect();
+      relayRef.current = null;
+      setRelayStatus('idle');
+      setPairedPeerLabel('');
       return;
     }
-
-    try {
-      setLanStatus('connecting');
-      const socket = new WebSocket(wsUrl.trim());
-      wsRef.current = socket;
-      socket.onopen = () => {
-        setLanStatus('connected');
-      };
-      socket.onmessage = (event) => {
-        const parsed = parsePartnerMessage(event.data);
-        if (parsed) {
-          setLanMessageCount((c) => c + 1);
-          handleExternalPartnerMessage(parsed);
-        }
-      };
-      socket.onerror = () => {
-        setLanStatus('error');
-      };
-      socket.onclose = () => {
-        setLanStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
-        wsRef.current = null;
-      };
-    } catch {
-      setLanStatus('error');
-    }
+    connectWithCode(pairingCodeInput);
   };
 
   const activeNotesLabel = useMemo(
@@ -1077,25 +1116,31 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           Sustain
         </button>
 
-        {/* Handy / LAN Coupling Button */}
+        {/* 5-Digit Code Pairing Button */}
         <button
           type="button"
-          onClick={() => setLanPanelOpen((o) => !o)}
-          aria-expanded={lanPanelOpen}
+          onClick={() => setPairingPanelOpen((o) => !o)}
+          aria-expanded={pairingPanelOpen}
           className={`inline-flex h-8 items-center gap-1.5 rounded border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-            lanStatus === 'connected'
+            relayStatus === 'connected'
               ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
-              : lanPanelOpen
+              : relayStatus === 'waiting_peer' || relayStatus === 'connecting'
+              ? 'border-amber-500/60 bg-amber-500/15 text-amber-200'
+              : pairingPanelOpen
               ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
               : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
           }`}
         >
-          {lanStatus === 'connected' ? (
+          {relayStatus === 'connected' || relayStatus === 'waiting_peer' ? (
             <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
           ) : (
             <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
           )}
-          Handy / LAN
+          {relayStatus === 'connected'
+            ? `Code ${pairingCodeInput}`
+            : relayStatus === 'waiting_peer'
+            ? `Wartet (${pairingCodeInput})`
+            : 'Handy-Code'}
         </button>
 
         {/* Right-aligned live chord readout */}
@@ -1128,20 +1173,20 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           aria-label="Partner-Computer Falling-Notes Konzertbühne mit 61 Tasten"
         />
 
-        {/* Docked Handy / LAN & Dual-Screen Pairing Overlay */}
-        {lanPanelOpen && (
+        {/* Docked 5-Digit Pairing Code & Dual-Screen Overlay */}
+        {pairingPanelOpen && (
           <aside
-            aria-label="Handy- und LAN-Kopplung"
-            className="absolute right-4 top-4 z-20 w-[340px] max-w-[calc(100%-2rem)] rounded-lg border border-slate-700/90 bg-[#0D121D]/98 p-4 text-xs text-slate-200 shadow-2xl"
+            aria-label="Partner-PC Kopplung per 5-stelligem Code"
+            className="absolute right-4 top-4 z-20 w-[356px] max-w-[calc(100%-2rem)] rounded-lg border border-slate-700/90 bg-[#0D121D]/98 p-4 text-xs text-slate-200 shadow-2xl"
           >
             <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-800">
               <div className="flex items-center gap-2 font-semibold text-slate-100">
                 <Wifi className="h-4 w-4 text-cyan-400" aria-hidden="true" />
-                Partner-PC Kopplung
+                Partner-PC Kopplung (5-stelliger Code)
               </div>
               <button
                 type="button"
-                onClick={() => setLanPanelOpen(false)}
+                onClick={() => setPairingPanelOpen(false)}
                 aria-label="Kopplungs-Panel schließen"
                 className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
               >
@@ -1149,86 +1194,112 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
               </button>
             </div>
 
-            <div className="mt-3 space-y-3">
-              {/* Same-browser BroadcastChannel Sync */}
-              <div className="rounded border border-emerald-500/30 bg-emerald-950/25 px-3 py-2">
-                <div className="flex items-center justify-between font-medium text-emerald-300">
-                  <span>Browser-Direktsync</span>
-                  <span className="font-mono text-[11px]">Aktiv</span>
+            <div className="mt-3 space-y-3.5">
+              {/* Primary: 5-Digit Handshake (HTTPS / Netlify compatible) */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleToggleCodePairing();
+                }}
+                className="space-y-2.5"
+              >
+                <label
+                  htmlFor="partner-pairing-code"
+                  className="block text-[11px] font-medium text-slate-300"
+                >
+                  5-stelligen Code aus der Android-App (oder Live-HUD) eingeben:
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    id="partner-pairing-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={5}
+                    value={pairingCodeInput}
+                    disabled={
+                      relayStatus === 'connected' ||
+                      relayStatus === 'waiting_peer' ||
+                      relayStatus === 'connecting'
+                    }
+                    onChange={(e) => setPairingCodeInput(sanitizePairingCode(e.target.value))}
+                    placeholder="48291"
+                    className="h-10 flex-1 rounded border border-slate-700 bg-[#070A10] px-3 text-center font-mono text-lg font-bold tracking-[0.3em] tabular-nums text-cyan-300 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none disabled:opacity-70"
+                  />
+                  <button
+                    type="submit"
+                    disabled={
+                      relayStatus === 'idle' || relayStatus === 'error'
+                        ? !isValidPairingCode(pairingCodeInput)
+                        : false
+                    }
+                    className={`h-10 rounded px-3.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed ${
+                      relayStatus === 'connected' ||
+                      relayStatus === 'waiting_peer' ||
+                      relayStatus === 'connecting'
+                        ? 'bg-rose-500/20 text-rose-200 border border-rose-500/50 hover:bg-rose-500/30'
+                        : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
+                    }`}
+                  >
+                    {relayStatus === 'connected' || relayStatus === 'waiting_peer'
+                      ? 'Trennen'
+                      : relayStatus === 'connecting'
+                      ? 'Verbindet…'
+                      : 'Verbinden'}
+                  </button>
                 </div>
-                <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
-                  Öffne dieses Fenster auf dem Zweitbildschirm oder Beamer — alle gespielten Töne aus dem Live-HUD erscheinen verzögerungsfrei als Lichtbänder.
+
+                <div className="flex items-center justify-between text-[11px] font-mono text-slate-400">
+                  <span>
+                    Handshake:{' '}
+                    <span
+                      className={
+                        relayStatus === 'connected'
+                          ? 'text-emerald-300 font-semibold'
+                          : relayStatus === 'waiting_peer' || relayStatus === 'connecting'
+                          ? 'text-amber-300'
+                          : relayStatus === 'error'
+                          ? 'text-rose-300'
+                          : 'text-slate-300'
+                      }
+                    >
+                      {relayStatus === 'connected'
+                        ? `Verbunden (${pairedPeerLabel || 'App'})`
+                        : relayStatus === 'waiting_peer'
+                        ? `Warte auf Handy (${pairingCodeInput})…`
+                        : relayStatus === 'connecting'
+                        ? 'WSS-Verbindung…'
+                        : relayStatus === 'error'
+                        ? 'Relay nicht erreichbar'
+                        : 'Bereit'}
+                    </span>
+                  </span>
+                  {relayMessageCount > 0 && <span>{relayMessageCount} Töne</span>}
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  Tippe in der Android-App (oder im Browser Live-HUD) auf <span className="text-slate-200 font-medium">Partner-PC</span>, lies den 5-stelligen Code ab und gib ihn hier ein. Läuft verschlüsselt per WSS (HTTPS-kompatibel für Netlify, kein eigener Server nötig).
+                </p>
+              </form>
+
+              {/* Secondary: Same-browser BroadcastChannel Sync */}
+              <div className="rounded border border-slate-800 bg-[#090D16] px-3 py-2.5">
+                <div className="flex items-center justify-between font-medium text-slate-200">
+                  <span>Zweitbildschirm (selber PC)</span>
+                  <span className="font-mono text-[11px] text-emerald-400">Aktiv</span>
+                </div>
+                <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                  Auf demselben Rechner synchronisiert Live-HUD automatisch verzögerungsfrei per Browser-Channel.
                 </p>
                 <a
                   href="?mode=partner"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="mt-2 inline-flex items-center gap-1.5 rounded border border-cyan-500/50 bg-cyan-500/15 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 transition-colors"
+                  className="mt-2 inline-flex items-center gap-1.5 rounded border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/20 transition-colors"
                 >
                   <ExternalLink className="h-3 w-3" aria-hidden="true" />
                   Zweitbildschirm-Fenster öffnen
                 </a>
-              </div>
-
-              {/* Android LAN WebSocket Bridge */}
-              <div className="space-y-2">
-                <label
-                  htmlFor="lan-ws-url"
-                  className="block text-[11px] font-medium text-slate-300"
-                >
-                  Android-App LAN-Stream (WebSocket-Bridge)
-                </label>
-                <div className="flex gap-1.5">
-                  <input
-                    id="lan-ws-url"
-                    type="text"
-                    value={wsUrl}
-                    onChange={(e) => setWsUrl(e.target.value)}
-                    placeholder="ws://192.168.1.42:8765"
-                    className="h-8 flex-1 rounded border border-slate-700 bg-[#070A10] px-2 font-mono text-[11px] text-slate-100 focus:border-cyan-500 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleToggleLanConnect}
-                    className={`h-8 rounded px-3 text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                      lanStatus === 'connected'
-                        ? 'bg-rose-500/20 text-rose-200 border border-rose-500/50 hover:bg-rose-500/30'
-                        : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400'
-                    }`}
-                  >
-                    {lanStatus === 'connected'
-                      ? 'Trennen'
-                      : lanStatus === 'connecting'
-                      ? 'Verbindet…'
-                      : 'Verbinden'}
-                  </button>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-slate-400 font-mono">
-                  <span>
-                    Status:{' '}
-                    <span
-                      className={
-                        lanStatus === 'connected'
-                          ? 'text-emerald-300'
-                          : lanStatus === 'error'
-                          ? 'text-amber-300'
-                          : 'text-slate-300'
-                      }
-                    >
-                      {lanStatus === 'connected'
-                        ? 'Verbunden'
-                        : lanStatus === 'connecting'
-                        ? 'Verbindungsaufbau…'
-                        : lanStatus === 'error'
-                        ? 'Bridge nicht erreichbar'
-                        : 'Bereit'}
-                    </span>
-                  </span>
-                  {lanMessageCount > 0 && <span>{lanMessageCount} Events</span>}
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400">
-                  Ideal für große Konzertflügel-Bänke (z. B. Salamander Grand Piano 1,27 GB): Smartphone trackt die Papier-Klaviatur und streamt MIDI per <span className="font-mono text-slate-300">PartnerStreamClient.kt</span> an diesen PC.
-                </p>
               </div>
             </div>
           </aside>

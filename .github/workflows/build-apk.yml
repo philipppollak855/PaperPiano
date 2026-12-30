@@ -48,7 +48,7 @@ jobs:
               https://raw.githubusercontent.com/ibireme/SF2Piano/master/TestSF2/GeneralUser_GS_SoftSynth_v1.44.sf2 || true
           fi
 
-      - name: Offizielles TinySoundFont tsf.h aktualisieren (Fallback: lokal gebündelt)
+      - name: "Offizielles TinySoundFont tsf.h aktualisieren (Fallback: lokal gebündelt)"
         run: |
           curl -fsSL -o app/src/main/cpp/tsf.h.tmp \
             https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h \

@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Unlock,
   Volume2,
+  Wifi,
 } from 'lucide-react';
 import {
   BrowserMicMonitor,
@@ -51,6 +52,11 @@ import {
   parsePartnerMessage,
   type PartnerMessage,
 } from './logic/partnerVisualizer';
+import {
+  PartnerWssRelayClient,
+  generatePairingCode,
+  type RelayConnectionState,
+} from './logic/partnerRelay';
 
 type AppTab = 'hud' | 'partner' | 'template' | 'android';
 
@@ -139,6 +145,9 @@ export default function App() {
   sustainRef.current = sustainEnabled;
   const partnerChannelRef = useRef<BroadcastChannel | null>(null);
   const partnerIncomingHandlerRef = useRef<((msg: PartnerMessage) => void) | null>(null);
+  const hudRelayRef = useRef<PartnerWssRelayClient | null>(null);
+  const [hudPairingCode, setHudPairingCode] = useState<string>('');
+  const [hudRelayState, setHudRelayState] = useState<RelayConnectionState>('idle');
 
   useEffect(() => {
     if (typeof BroadcastChannel === 'undefined') return;
@@ -153,6 +162,8 @@ export default function App() {
     return () => {
       ch.close();
       partnerChannelRef.current = null;
+      hudRelayRef.current?.disconnect();
+      hudRelayRef.current = null;
     };
   }, []);
 
@@ -162,7 +173,30 @@ export default function App() {
     } catch {
       // Ignore BroadcastChannel postMessage errors if closed
     }
+    hudRelayRef.current?.sendMidi(msg);
   }, []);
+
+  const handleToggleHudPairingCode = useCallback(() => {
+    if (hudRelayState !== 'idle' && hudRelayState !== 'error') {
+      hudRelayRef.current?.disconnect();
+      hudRelayRef.current = null;
+      setHudRelayState('idle');
+      setHudPairingCode('');
+      return;
+    }
+    const code = generatePairingCode();
+    setHudPairingCode(code);
+    const client = new PartnerWssRelayClient('web_hud', {
+      onStateChange: (next) => {
+        setHudRelayState(next);
+      },
+      onMidiMessage: () => {
+        // HUD acts as sender
+      },
+    });
+    hudRelayRef.current = client;
+    client.connect(code);
+  }, [hudRelayState]);
 
   const showNotice = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -934,7 +968,28 @@ export default function App() {
               }`}
             >
               <Hand className="h-3.5 w-3.5" aria-hidden="true" />
-              {demoHandsActive ? 'Demo stoppen' : 'Demo-Hände'}
+              {demoHandsActive ? 'Stop' : 'Demo'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleHudPairingCode}
+              aria-pressed={hudRelayState !== 'idle' && hudRelayState !== 'error'}
+              title="5-stelligen Kopplungs-Code für Partner-PC (Netlify) erzeugen"
+              className={`inline-flex h-8 items-center gap-1 rounded border px-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                hudRelayState === 'connected'
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300 font-mono'
+                  : hudRelayState === 'waiting_peer' || hudRelayState === 'connecting'
+                  ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200 font-mono'
+                  : 'border-slate-700 bg-slate-900 text-slate-200 hover:border-slate-500'
+              }`}
+            >
+              <Wifi className="h-3.5 w-3.5" aria-hidden="true" />
+              {hudRelayState === 'connected'
+                ? `PC ✓ ${hudPairingCode}`
+                : hudRelayState === 'waiting_peer' || hudRelayState === 'connecting'
+                ? `Code ${hudPairingCode}`
+                : 'PC-Code'}
             </button>
 
             {/* Sensitivity slider */}
