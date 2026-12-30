@@ -255,7 +255,7 @@ public:
                         sustainedNotes_[cmd.note & 127] = true;
                     } else {
                         if (sf) {
-                            tsf_note_off(sf, -1, cmd.note);
+                            tsf_note_off(sf, cmd.preset, cmd.note);
                         } else {
                             releaseFallbackVoice(cmd.note);
                         }
@@ -265,10 +265,11 @@ public:
                 case MidiCmdType::SetSustain:
                     sustainActive_ = cmd.flag;
                     if (!sustainActive_) {
+                        const int activePreset = currentPreset_.load(std::memory_order_relaxed);
                         for (int n = 0; n < 128; ++n) {
                             if (sustainedNotes_[n]) {
                                 sustainedNotes_[n] = false;
-                                if (sf) tsf_note_off(sf, -1, n);
+                                if (sf) tsf_note_off(sf, activePreset, n);
                                 else releaseFallbackVoice(n);
                             }
                         }

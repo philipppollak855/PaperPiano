@@ -125,7 +125,7 @@ class ArucoHomography {
     fun screenToKeyboard(xNorm: Float, yNorm: Float): Point2f? {
         val inv = hScreenToUnit ?: return null
         val src = Mat(1, 1, CvType.CV_32FC2)
-        src.put(0, 0, xNorm, yNorm)
+        src.put(0, 0, xNorm.toDouble(), yNorm.toDouble())
         val dst = Mat()
         Core.perspectiveTransform(src, dst, inv)
         val result = dst.get(0, 0)
