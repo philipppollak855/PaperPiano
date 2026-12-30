@@ -556,6 +556,7 @@ fun PaperPianoHud(
                 onStartDownload = onStartUpdateDownload,
                 onOpenPermission = onOpenInstallPermission,
                 onLaunchInstall = onInstallDownloadedApk,
+                onOpenBrowserFallback = onOpenUrl,
                 onDismiss = { updateDialogOpen = false },
             )
         }
@@ -1058,6 +1059,7 @@ private fun AppUpdateDialog(
     onStartDownload: (AvailableUpdate) -> Unit,
     onOpenPermission: () -> Unit,
     onLaunchInstall: () -> Unit,
+    onOpenBrowserFallback: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(
@@ -1145,15 +1147,33 @@ private fun AppUpdateDialog(
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Deine gespeicherten SF2-SoundFonts bleiben in Downloads/PaperPianoCV sicher erhalten.",
+                            text = if (updateState.partialDownloadedMb > 0.1f) {
+                                "Bereits ${"%.1f".format(updateState.partialDownloadedMb)} MB gespeichert — Download wird exakt dort fortgesetzt."
+                            } else {
+                                "Deine gespeicherten SF2-SoundFonts bleiben in Downloads/PaperPianoCV sicher erhalten."
+                            },
                             color = Color(0xFF94A3B8),
                             fontSize = 12.sp,
                         )
-                        Button(
-                            onClick = { onStartDownload(updateState.update) },
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("Update herunterladen & installieren", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Button(
+                                onClick = { onStartDownload(updateState.update) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(
+                                    text = if (updateState.partialDownloadedMb > 0.1f) "Download fortsetzen" else "Herunterladen & installieren",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenBrowserFallback(updateState.update.apkUrl) },
+                            ) {
+                                Text("Browser", fontSize = 12.sp)
+                            }
                         }
                     }
 
@@ -1169,7 +1189,7 @@ private fun AppUpdateDialog(
                             modifier = Modifier.fillMaxWidth().height(8.dp),
                         )
                         val mbText = if (updateState.totalMb > 0f) {
-                            "${updateState.progress}% · ${"%.1f".format(updateState.downloadedMb)} / ${"%.1f".format(updateState.totalMb)} MB"
+                            "${updateState.progress}% · ${"%.1f".format(updateState.downloadedMb)} / ${"%.1f".format(updateState.totalMb)} MB (wird zwischengespeichert)"
                         } else {
                             "${"%.1f".format(updateState.downloadedMb)} MB geladen…"
                         }
@@ -1178,13 +1198,13 @@ private fun AppUpdateDialog(
 
                     is UpdateUiState.NeedsInstallPermission -> {
                         Text(
-                            text = "Update v${updateState.update.versionName} ist fertig geladen!",
+                            text = "Update v${updateState.update.versionName} ist fertig geladen (100%)!",
                             color = Color(0xFF34D399),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Android benötigt einmalig die Freigabe „Aus dieser Quelle zulassen“. Tippe unten auf den Button, aktiviere den Schalter und geh zurück — die Installation startet dann automatisch.",
+                            text = "Android benötigt einmalig die Freigabe „Aus dieser Quelle zulassen“. Falls Android die App dabei kurz neu startet, bleibt die fertige APK gespeichert und du kannst danach direkt auf „Jetzt installieren“ tippen.",
                             color = Color(0xFFE2E8F0),
                             fontSize = 12.sp,
                         )
@@ -1195,18 +1215,31 @@ private fun AppUpdateDialog(
 
                     is UpdateUiState.ReadyToInstall -> {
                         Text(
-                            text = "Update v${updateState.update.versionName} ist bereit!",
+                            text = "Update v${updateState.update.versionName} ist fertig geladen & bereit!",
                             color = Color(0xFF34D399),
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
-                            text = "Hinweis beim ersten Umstieg auf die feste Signatur: Falls Android einmalig einen Paketkonflikt meldet, App kurz deinstallieren & APK installieren – deine SF2-Dateien bleiben in Downloads/PaperPianoCV erhalten. Alle weiteren Updates laufen direkt drüber!",
+                            text = "Hinweis beim ersten Umstieg auf die feste Signatur: Falls Android einmalig einen Paketkonflikt meldet, App kurz deinstallieren & APK installieren – deine SF2-Dateien bleiben in Downloads/PaperPianoCV erhalten.",
                             color = Color(0xFF94A3B8),
                             fontSize = 11.sp,
                         )
-                        Button(onClick = onLaunchInstall, modifier = Modifier.fillMaxWidth()) {
-                            Text("Jetzt installieren", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(
+                                onClick = onLaunchInstall,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("Jetzt installieren", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = { onOpenBrowserFallback(updateState.update.apkUrl) },
+                            ) {
+                                Text("Browser", fontSize = 12.sp)
+                            }
                         }
                     }
 
@@ -1217,8 +1250,20 @@ private fun AppUpdateDialog(
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
                         )
-                        Button(onClick = onCheckAgain, modifier = Modifier.fillMaxWidth()) {
-                            Text("Erneut versuchen", fontSize = 13.sp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Button(onClick = onCheckAgain, modifier = Modifier.weight(1f)) {
+                                Text("Erneut versuchen", fontSize = 13.sp)
+                            }
+                            if (updateState.fallbackUrl != null) {
+                                OutlinedButton(
+                                    onClick = { onOpenBrowserFallback(updateState.fallbackUrl) },
+                                ) {
+                                    Text("Im Browser laden", fontSize = 12.sp)
+                                }
+                            }
                         }
                     }
                 }

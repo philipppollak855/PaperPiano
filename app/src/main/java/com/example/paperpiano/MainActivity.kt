@@ -101,6 +101,9 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var lastDisplayRotation: Int = Surface.ROTATION_90
 
+    @Volatile
+    private var isDownloadingUpdate: Boolean = false
+
     private class LumaSnapshot(val width: Int, val height: Int, val luma: FloatArray)
 
     @Volatile
@@ -238,57 +241,67 @@ class MainActivity : ComponentActivity() {
         cameraPipeline = CameraPipeline(
             context = this,
             onFrame = { imageProxy ->
-                val rawBitmap = imageProxy.toBitmap()
-                val rotation = imageProxy.imageInfo.rotationDegrees
-                val mx = activeMirrorX
-                val my = activeMirrorY
+                try {
+                    if (!isDownloadingUpdate) {
+                        val rawBitmap = imageProxy.toBitmap()
+                        val rotation = imageProxy.imageInfo.rotationDegrees
+                        val mx = activeMirrorX
+                        val my = activeMirrorY
 
-                // Transform source bitmap identically to PreviewView BEFORE ArUco, MediaPipe & Shadow analysis
-                val bitmap = transformCameraBitmap(rawBitmap, rotation, mx, my)
-                val ts = System.currentTimeMillis()
+                        // Transform source bitmap identically to PreviewView BEFORE ArUco, MediaPipe & Shadow analysis
+                        val bitmap = transformCameraBitmap(rawBitmap, rotation, mx, my)
+                        if (bitmap !== rawBitmap && !rawBitmap.isRecycled) {
+                            rawBitmap.recycle()
+                        }
+                        val ts = System.currentTimeMillis()
 
-                if (bitmap.height > 0) {
-                    val ratio = bitmap.width.toFloat() / bitmap.height.toFloat()
-                    if (kotlin.math.abs(ratio - cameraAspectRatio) > 0.01f) {
-                        runOnUiThread { cameraAspectRatio = ratio }
-                    }
-                }
-
-                latestLumaSnapshot = captureLumaSnapshot(bitmap)
-
-                if (autoArucoEnabled && !arucoHomography.isLocked) {
-                    arucoFrameSkip = (arucoFrameSkip + 1) % 2
-                    if (arucoFrameSkip == 0) {
-                        val rgba = Mat()
-                        val gray = Mat()
-                        Utils.bitmapToMat(bitmap, rgba)
-                        Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                        val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
-                        rgba.release()
-                        gray.release()
-                        val updatedCorners = if (res.updated) arucoHomography.corners else null
-                        runOnUiThread {
-                            visibleMarkerIds = res.visibleMarkerIds
-                            if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
-                                setMirrorState(
-                                    newX = activeMirrorX xor res.requestFlipX,
-                                    newY = activeMirrorY xor res.requestFlipY,
-                                )
-                                arucoHomography.resetMemory()
-                            } else if (updatedCorners != null) {
-                                quadCorners = updatedCorners
+                        if (bitmap.height > 0) {
+                            val ratio = bitmap.width.toFloat() / bitmap.height.toFloat()
+                            if (kotlin.math.abs(ratio - cameraAspectRatio) > 0.01f) {
+                                runOnUiThread { cameraAspectRatio = ratio }
                             }
                         }
-                    }
-                }
-                handTracker.detectAsync(bitmap, ts)
-                imageProxy.close()
 
-                frameCounter++
-                if (ts - lastFpsWindowMs >= 1000L) {
-                    fps = frameCounter
-                    frameCounter = 0
-                    lastFpsWindowMs = ts
+                        latestLumaSnapshot = captureLumaSnapshot(bitmap)
+
+                        if (autoArucoEnabled && !arucoHomography.isLocked) {
+                            arucoFrameSkip = (arucoFrameSkip + 1) % 2
+                            if (arucoFrameSkip == 0) {
+                                val rgba = Mat()
+                                val gray = Mat()
+                                Utils.bitmapToMat(bitmap, rgba)
+                                Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
+                                rgba.release()
+                                gray.release()
+                                val updatedCorners = if (res.updated) arucoHomography.corners else null
+                                runOnUiThread {
+                                    visibleMarkerIds = res.visibleMarkerIds
+                                    if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
+                                        setMirrorState(
+                                            newX = activeMirrorX xor res.requestFlipX,
+                                            newY = activeMirrorY xor res.requestFlipY,
+                                        )
+                                        arucoHomography.resetMemory()
+                                    } else if (updatedCorners != null) {
+                                        quadCorners = updatedCorners
+                                    }
+                                }
+                            }
+                        }
+                        handTracker.detectAsync(bitmap, ts)
+
+                        frameCounter++
+                        if (ts - lastFpsWindowMs >= 1000L) {
+                            fps = frameCounter
+                            frameCounter = 0
+                            lastFpsWindowMs = ts
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Never crash the app on transient camera/CV memory spikes
+                } finally {
+                    imageProxy.close()
                 }
             },
             onLensesDiscovered = { lenses, activeId ->
@@ -528,12 +541,25 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             val result = appUpdater.checkForUpdate()
             result.onSuccess { found ->
-                updateState = if (found != null) {
-                    UpdateUiState.Available(found)
+                if (found != null) {
+                    val completed = appUpdater.findCompletedApk(found.versionCode)
+                    if (completed != null) {
+                        // Already downloaded earlier (e.g. before OS permission restart) -> never lose progress!
+                        pendingInstallApk = completed
+                        pendingInstallUpdate = found
+                        updateState = if (appUpdater.canInstallApks()) {
+                            UpdateUiState.ReadyToInstall(found, completed)
+                        } else {
+                            UpdateUiState.NeedsInstallPermission(found, completed)
+                        }
+                    } else {
+                        val partialMb = appUpdater.partialDownloadMb(found.versionCode)
+                        updateState = UpdateUiState.Available(found, partialDownloadedMb = partialMb)
+                    }
                 } else if (showChecking) {
-                    UpdateUiState.UpToDate(appUpdater.currentVersionName(), appUpdater.currentVersionCode())
+                    updateState = UpdateUiState.UpToDate(appUpdater.currentVersionName(), appUpdater.currentVersionCode())
                 } else {
-                    UpdateUiState.Idle
+                    updateState = UpdateUiState.Idle
                 }
             }.onFailure { err ->
                 if (showChecking) {
@@ -544,25 +570,60 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startApkDownload(update: AvailableUpdate) {
-        updateState = UpdateUiState.Downloading(update, 0, 0f, update.apkSizeBytes / (1024f * 1024f))
+        if (isDownloadingUpdate) return
+        val existingCompleted = appUpdater.findCompletedApk(update.versionCode)
+        if (existingCompleted != null) {
+            pendingInstallApk = existingCompleted
+            pendingInstallUpdate = update
+            if (appUpdater.canInstallApks()) {
+                updateState = UpdateUiState.ReadyToInstall(update, existingCompleted)
+                launchInstallerSafely(update, existingCompleted)
+            } else {
+                updateState = UpdateUiState.NeedsInstallPermission(update, existingCompleted)
+            }
+            return
+        }
+
+        val partialMb = appUpdater.partialDownloadMb(update.versionCode)
+        val totalMbInit = update.apkSizeBytes / (1024f * 1024f)
+        val initPct = if (totalMbInit > 0f) ((partialMb / totalMbInit) * 100f).toInt().coerceIn(0, 99) else 0
+        isDownloadingUpdate = true
+        updateState = UpdateUiState.Downloading(update, initPct, partialMb, totalMbInit)
         lifecycleScope.launch {
-            val result = appUpdater.downloadApk(update) { pct, dlMb, totalMb ->
-                runOnUiThread {
-                    updateState = UpdateUiState.Downloading(update, pct, dlMb, totalMb)
+            try {
+                val result = appUpdater.downloadApk(update) { pct, dlMb, totalMb ->
+                    runOnUiThread {
+                        updateState = UpdateUiState.Downloading(update, pct, dlMb, totalMb)
+                    }
                 }
-            }
-            result.onSuccess { apkFile ->
-                pendingInstallApk = apkFile
-                pendingInstallUpdate = update
-                if (appUpdater.canInstallApks()) {
-                    updateState = UpdateUiState.ReadyToInstall(update, apkFile)
-                    appUpdater.launchApkInstaller(apkFile)
-                } else {
-                    updateState = UpdateUiState.NeedsInstallPermission(update, apkFile)
+                result.onSuccess { apkFile ->
+                    pendingInstallApk = apkFile
+                    pendingInstallUpdate = update
+                    if (appUpdater.canInstallApks()) {
+                        updateState = UpdateUiState.ReadyToInstall(update, apkFile)
+                        launchInstallerSafely(update, apkFile)
+                    } else {
+                        updateState = UpdateUiState.NeedsInstallPermission(update, apkFile)
+                    }
+                }.onFailure { err ->
+                    updateState = UpdateUiState.Error(
+                        message = err.message ?: "APK-Download fehlgeschlagen.",
+                        fallbackUrl = update.apkUrl,
+                    )
                 }
-            }.onFailure { err ->
-                updateState = UpdateUiState.Error(err.message ?: "APK-Download fehlgeschlagen.")
+            } finally {
+                isDownloadingUpdate = false
             }
+        }
+    }
+
+    private fun launchInstallerSafely(update: AvailableUpdate, apkFile: File) {
+        val res = appUpdater.launchApkInstaller(apkFile)
+        res.onFailure { err ->
+            updateState = UpdateUiState.Error(
+                message = err.message ?: "Paketinstaller konnte nicht gestartet werden.",
+                fallbackUrl = update.apkUrl,
+            )
         }
     }
 
@@ -575,7 +636,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         updateState = UpdateUiState.ReadyToInstall(upd, file)
-        appUpdater.launchApkInstaller(file)
+        launchInstallerSafely(upd, file)
     }
 
     override fun onPause() {
@@ -595,7 +656,7 @@ class MainActivity : ComponentActivity() {
         val st = updateState
         if (st is UpdateUiState.NeedsInstallPermission && appUpdater.canInstallApks()) {
             updateState = UpdateUiState.ReadyToInstall(st.update, st.apkFile)
-            appUpdater.launchApkInstaller(st.apkFile)
+            launchInstallerSafely(st.update, st.apkFile)
         }
     }
 
