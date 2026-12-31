@@ -7,6 +7,7 @@ export interface PreviewViewport {
   x: number;
   y: number;
   zoom: number;
+  rotate180?: boolean;
 }
 
 export function mirrorPreviewPoint(point: Point2D, flipX: boolean, flipY: boolean): Point2D {
@@ -14,9 +15,22 @@ export function mirrorPreviewPoint(point: Point2D, flipX: boolean, flipY: boolea
 }
 
 export function mapPreviewPoint(point: Point2D, view: PreviewViewport, inverse = false): Point2D {
-  return inverse
-    ? { x: point.x / view.zoom + view.x, y: point.y / view.zoom + view.y }
-    : { x: (point.x - view.x) * view.zoom, y: (point.y - view.y) * view.zoom };
+  const rotate = Boolean(view.rotate180);
+  if (inverse) {
+    return mirrorPreviewPoint({ x: point.x / view.zoom + view.x, y: point.y / view.zoom + view.y }, rotate, rotate);
+  }
+  const oriented = mirrorPreviewPoint(point, rotate, rotate);
+  return { x: (oriented.x - view.x) * view.zoom, y: (oriented.y - view.y) * view.zoom };
+}
+
+export function isPreviewKeyboardUpsideDown(
+  [ol, or, ur, ul]: QuadCorners,
+  mirrorX: boolean,
+  mirrorY: boolean,
+): boolean {
+  const rightToLeft = (ol.x + ul.x > or.x + ur.x) !== mirrorX;
+  const bottomToTop = (ol.y + or.y > ul.y + ur.y) !== mirrorY;
+  return rightToLeft && bottomToTop;
 }
 
 /** 3x3 row-major homography matrix [h0, h1, h2, h3, h4, h5, h6, h7, h8] */

@@ -25,6 +25,7 @@ import {
   applyHomography,
   projectFingertipToKeyboard,
   isValidConvexQuad,
+  isPreviewKeyboardUpsideDown,
   mapPreviewPoint,
   mirrorPreviewPoint,
   DEFAULT_NORMALIZED_QUAD,
@@ -96,6 +97,31 @@ test('zoomed mouse edits round-trip through every preview orientation', () => {
     assert.deepEqual(display, expected);
     assert.deepEqual(mirrorPreviewPoint(mapPreviewPoint(display, view, true), flipX, flipY), point);
   }
+});
+
+test('rotating only the view preserves piano corner identities and maps edits back to the camera', () => {
+  const corners: QuadCorners = [
+    { x: 0.125, y: 0.375 }, { x: 0.625, y: 0.375 },
+    { x: 0.75, y: 0.5 }, { x: 0.125, y: 0.5 },
+  ];
+  const view = { x: 0, y: 0.25, zoom: 2 };
+  const rotated = { x: 0.5, y: 0.25, zoom: 2, rotate180: true };
+  const [ol, or, ur, ul] = corners;
+  const turn = (point: QuadCorners[number]) => mirrorPreviewPoint(point, true, true);
+  const upsideDown: QuadCorners = [turn(ol), turn(or), turn(ur), turn(ul)];
+  assert.equal(isPreviewKeyboardUpsideDown(corners, false, false), false);
+  assert.equal(isPreviewKeyboardUpsideDown(upsideDown, false, false), true);
+  assert.equal(isPreviewKeyboardUpsideDown(upsideDown, true, true), false);
+  const homography = computeUnitToQuadHomography(corners);
+  assert.ok(homography);
+  const lowNote = applyHomography(homography, { x: 0, y: 0 });
+  const highNote = applyHomography(homography, { x: 1, y: 0 });
+  assert.ok(mapPreviewPoint(lowNote, view).x < mapPreviewPoint(highNote, view).x);
+  assert.ok(mapPreviewPoint(lowNote, rotated).x > mapPreviewPoint(highNote, rotated).x);
+  for (const corner of corners) {
+    assert.deepEqual(mapPreviewPoint(mapPreviewPoint(corner, rotated), rotated, true), corner);
+  }
+  assert.deepEqual(mapPreviewPoint({ x: 0.875, y: 0.625 }, rotated, true), { x: 0.0625, y: 0.4375 });
 });
 
 test('calibration relay preserves the captured frame orientation or falls back for older phones', () => {

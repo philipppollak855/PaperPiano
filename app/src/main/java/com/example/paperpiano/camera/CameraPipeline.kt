@@ -132,6 +132,7 @@ class CameraPipeline(
 
         val analysis = ImageAnalysis.Builder()
             .setTargetRotation(displayRot)
+            .setOutputImageRotationEnabled(false)
             .setResolutionSelector(resolutionSelector)
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
