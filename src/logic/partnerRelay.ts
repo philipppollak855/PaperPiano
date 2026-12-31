@@ -48,12 +48,16 @@ export interface RemoteCalibState {
   tiltDeg: number;
   keyboardSize?: KeyboardSize;
   snapshotJpg?: string;
+  snapshotMirrorX?: boolean;
+  snapshotMirrorY?: boolean;
 }
 
 export type RemoteCalibCommand =
   | { action: 'requestState' }
   | {
       action: 'setCorners';
+      mirrorX?: boolean;
+      mirrorY?: boolean;
       corners: [
         [number, number],
         [number, number],
@@ -329,6 +333,8 @@ export function parseRelayEnvelope(
               typeof obj.snapshotJpg === 'string' && obj.snapshotJpg.length > 0
                 ? obj.snapshotJpg
                 : undefined,
+            snapshotMirrorX: typeof obj.snapshotMirrorX === 'boolean' ? obj.snapshotMirrorX : Boolean(obj.mirrorX),
+            snapshotMirrorY: typeof obj.snapshotMirrorY === 'boolean' ? obj.snapshotMirrorY : Boolean(obj.mirrorY),
           },
         };
       }

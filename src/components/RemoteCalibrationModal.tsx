@@ -22,7 +22,11 @@ import {
 import {
   applyHomography,
   computeUnitToQuadHomography,
+  isValidConvexQuad,
+  mapPreviewPoint,
+  mirrorPreviewPoint,
   type Point2D,
+  type PreviewViewport,
   type QuadCorners,
 } from '../logic/homography';
 import { getKeyboardSpec, type KeyboardSize } from '../logic/keyboardGeometry';
@@ -61,6 +65,18 @@ const CORNER_LABELS = ['OL', 'OR', 'UR', 'UL'] as const;
 const CORNER_NAMES = ['Oben-Links', 'Oben-Rechts', 'Unten-Rechts', 'Unten-Links'] as const;
 const VIEWBOX_W = 960;
 const VIEWBOX_H = 540;
+const FULL_VIEW: PreviewViewport = { x: 0, y: 0, zoom: 1 };
+
+function previewImageStyle(view: PreviewViewport, flipX: boolean, flipY: boolean): React.CSSProperties {
+  return {
+    left: `${-view.x * view.zoom * 100}%`,
+    top: `${-view.y * view.zoom * 100}%`,
+    width: `${view.zoom * 100}%`,
+    height: `${view.zoom * 100}%`,
+    maxWidth: 'none',
+    transform: `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})`,
+  };
+}
 
 function clampNorm(v: number): number {
   return Math.max(0.005, Math.min(0.995, v));
@@ -97,16 +113,23 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [localSens, setLocalSens] = useState<number>(calibState?.sensitivity ?? 0.65);
   const [actionFlash, setActionFlash] = useState<string | null>(null);
+  const [view, setView] = useState(FULL_VIEW);
+  const [zoomMode, setZoomMode] = useState('1');
+  const [showLoupe, setShowLoupe] = useState(false);
+  const [editMirror, setEditMirror] = useState(() => ({
+    x: calibState?.mirrorX ?? false,
+    y: calibState?.mirrorY ?? false,
+  }));
+  const editMirrorRef = useRef(editMirror);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragModeRef = useRef<
     | { kind: 'none' }
-    | { kind: 'corner'; idx: number }
+    | { kind: 'corner'; idx: number; offsetX: number; offsetY: number }
     | { kind: 'board'; lastX: number; lastY: number }
   >({ kind: 'none' });
   const localCornersRef = useRef<CornerTuple>(localCorners);
   localCornersRef.current = localCorners;
-  const lastThrottleSendRef = useRef<number>(0);
 
   const isConnected = relayStatus === 'connected';
 
@@ -114,6 +137,21 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
   useEffect(() => {
     if (!calibState) return;
     if (dragModeRef.current.kind === 'none') {
+      const flipX = editMirrorRef.current.x !== calibState.mirrorX;
+      const flipY = editMirrorRef.current.y !== calibState.mirrorY;
+      if (flipX || flipY) {
+        const next = { x: calibState.mirrorX, y: calibState.mirrorY };
+        editMirrorRef.current = next;
+        setEditMirror(next);
+        setView((prev) => {
+          const origin = mirrorPreviewPoint(prev, flipX, flipY);
+          return {
+            x: origin.x - (flipX ? 1 / prev.zoom : 0),
+            y: origin.y - (flipY ? 1 / prev.zoom : 0),
+            zoom: prev.zoom,
+          };
+        });
+      }
       setLocalCorners(calibState.corners);
     }
     setLocalSens(calibState.sensitivity);
@@ -146,17 +184,33 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
 
   const pushCorners = useCallback(
     (next: CornerTuple, immediate: boolean) => {
+      const point = ([x, y]: [number, number]) => ({ x, y });
+      if (!isValidConvexQuad([point(next[0]), point(next[1]), point(next[2]), point(next[3])])) return;
       setLocalCorners(next);
       localCornersRef.current = next;
-      if (!isConnected) return;
-      const now = performance.now();
-      if (immediate || now - lastThrottleSendRef.current >= 60) {
-        lastThrottleSendRef.current = now;
-        onSendCommand({ action: 'setCorners', corners: next });
+      if (isConnected && immediate) {
+        onSendCommand({ action: 'setCorners', corners: next, mirrorX: editMirror.x, mirrorY: editMirror.y });
       }
     },
-    [isConnected, onSendCommand]
+    [editMirror, isConnected, onSendCommand]
   );
+
+  const focusZoom = useCallback((mode: string, index: number) => {
+    const corners = localCornersRef.current;
+    const yValues = corners.map((point) => point[1]);
+    const minY = Math.min(...yValues);
+    const maxY = Math.max(...yValues);
+    const zoom = mode === 'auto' ? Math.max(1, Math.min(3, 0.55 / Math.max(0.01, maxY - minY))) : Number(mode);
+    const half = 0.5 / zoom;
+    const origin = (center: number) => Math.min(1 - 2 * half, Math.max(0, center - half));
+    setView({ x: origin(corners[index][0]), y: origin((minY + maxY) / 2), zoom });
+  }, []);
+
+  const selectCorner = useCallback((index: number) => {
+    setSelectedCorner(index);
+    setShowLoupe(true);
+    focusZoom(zoomMode, index);
+  }, [focusZoom, zoomMode]);
 
   const nudgeSelectedCorner = useCallback(
     (dx: number, dy: number) => {
@@ -205,23 +259,21 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
         e.preventDefault();
         nudgeSelectedCorner(0, step);
       } else if (e.key >= '1' && e.key <= '4') {
-        setSelectedCorner(Number(e.key) - 1);
+        selectCorner(Number(e.key) - 1);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, nudgeSelectedCorner, onClose]);
+  }, [open, nudgeSelectedCorner, onClose, selectCorner]);
 
   const clientToNorm = useCallback((clientX: number, clientY: number): [number, number] | null => {
     const svg = svgRef.current;
     if (!svg) return null;
     const rect = svg.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return null;
-    return [
-      clampNorm((clientX - rect.left) / rect.width),
-      clampNorm((clientY - rect.top) / rect.height),
-    ];
-  }, []);
+    const point = mapPreviewPoint({ x: (clientX - rect.left) / rect.width, y: (clientY - rect.top) / rect.height }, view, true);
+    return [point.x, point.y];
+  }, [view]);
 
   const handleSvgPointerDown = (e: React.PointerEvent<SVGSVGElement>) => {
     const pt = clientToNorm(e.clientX, e.clientY);
@@ -229,21 +281,25 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
     const [nx, ny] = pt;
     const curr = localCornersRef.current;
 
-    // Check 4 corner handles first (generous hit radius in normalized units)
-    let bestIdx = -1;
-    let bestDist = 0.055;
-    for (let i = 0; i < 4; i++) {
-      const d = Math.hypot(curr[i][0] - nx, curr[i][1] - ny);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
+    const badge = (e.target as Element).closest('[data-corner]');
+    let bestIdx = badge ? Number(badge.getAttribute('data-corner')) : -1;
+    if (bestIdx < 0) {
+      const { width, height } = e.currentTarget.getBoundingClientRect();
+      let bestDist = 26;
+      for (let i = 0; i < 4; i++) {
+        const d = Math.hypot((curr[i][0] - nx) * width * view.zoom, (curr[i][1] - ny) * height * view.zoom);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
       }
     }
 
     if (bestIdx >= 0) {
       e.currentTarget.setPointerCapture(e.pointerId);
       setSelectedCorner(bestIdx);
-      dragModeRef.current = { kind: 'corner', idx: bestIdx };
+      setShowLoupe(true);
+      dragModeRef.current = { kind: 'corner', idx: bestIdx, offsetX: curr[bestIdx][0] - nx, offsetY: curr[bestIdx][1] - ny };
       return;
     }
 
@@ -268,7 +324,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
         [...curr[2]] as [number, number],
         [...curr[3]] as [number, number],
       ];
-      next[mode.idx] = [nx, ny];
+      next[mode.idx] = [clampNorm(nx + mode.offsetX), clampNorm(ny + mode.offsetY)];
       pushCorners(next, false);
     } else if (mode.kind === 'board') {
       const dx = nx - mode.lastX;
@@ -319,12 +375,15 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
       const botY = quadPts[3].y + (quadPts[2].y - quadPts[3].y) * u;
       return { x: topX + (botX - topX) * v, y: topY + (botY - topY) * v };
     };
-
+    const toView = (point: Point2D): Point2D => {
+      const p = mapPreviewPoint({ x: point.x / VIEWBOX_W, y: point.y / VIEWBOX_H }, view);
+      return { x: p.x * VIEWBOX_W, y: p.y * VIEWBOX_H };
+    };
     const toPoly = (u0: number, u1: number, v1: number): string => {
-      const p0 = project(u0, 0);
-      const p1 = project(u1, 0);
-      const p2 = project(u1, v1);
-      const p3 = project(u0, v1);
+      const p0 = toView(project(u0, 0));
+      const p1 = toView(project(u1, 0));
+      const p2 = toView(project(u1, v1));
+      const p3 = toView(project(u0, v1));
       return `${p0.x.toFixed(1)},${p0.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)} ${p3.x.toFixed(1)},${p3.y.toFixed(1)}`;
     };
 
@@ -337,9 +396,10 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
       midi: k.midi,
       points: toPoly(k.u0, k.u1, k.v1),
     }));
-    const borderPoints = quadPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-    return { quadPts, whitePolys, blackPolys, borderPoints };
-  }, [localCorners, activeKeyboardSize]);
+    const viewPoints = quadPts.map(toView);
+    const borderPoints = viewPoints.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    return { quadPts: viewPoints, whitePolys, blackPolys, borderPoints };
+  }, [localCorners, activeKeyboardSize, view]);
 
   if (!open) return null;
 
@@ -354,6 +414,14 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
   const snapshotUrl = calibState?.snapshotJpg
     ? `data:image/jpeg;base64,${calibState.snapshotJpg}`
     : null;
+  const snapshotFlipX = editMirror.x !== (calibState?.snapshotMirrorX ?? mirrorX);
+  const snapshotFlipY = editMirror.y !== (calibState?.snapshotMirrorY ?? mirrorY);
+  const [loupeX, loupeY] = localCorners[selectedCorner];
+  const loupeView = { x: loupeX - 0.125, y: loupeY - 0.125, zoom: 4 };
+  const changeOrientation = (x: boolean, y: boolean) => {
+    if (dragModeRef.current.kind !== 'none') return;
+    onSendCommand({ action: 'setOptions', mirrorX: x, mirrorY: y });
+  };
 
   return (
     <div
@@ -450,13 +518,31 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
               </div>
             ) : (
               <div className="w-full max-w-4xl space-y-3">
+                <div className="flex items-center justify-end gap-2 text-xs text-slate-200">
+                  <label htmlFor="calibration-zoom">Auf Klaviatur zoomen</label>
+                  <select
+                    id="calibration-zoom"
+                    value={zoomMode}
+                    onChange={(e) => {
+                      setZoomMode(e.target.value);
+                      focusZoom(e.target.value, selectedCorner);
+                    }}
+                    className="rounded-md border border-white/10 bg-[#0B1220] px-2 py-1"
+                  >
+                    <option value="1">1×</option>
+                    <option value="2">2×</option>
+                    <option value="3">3×</option>
+                    <option value="auto">Auto-Zoom</option>
+                  </select>
+                </div>
                 <div className="relative aspect-video w-full overflow-hidden rounded-xl border border-white/[0.12] bg-[#070B14] shadow-2xl select-none">
                   {snapshotUrl ? (
                     <img
                       src={snapshotUrl}
                       alt="Live-Vorschau der Handy-Kamera"
                       draggable={false}
-                      className="h-full w-full object-fill pointer-events-none select-none"
+                      className="pointer-events-none absolute object-fill select-none"
+                      style={previewImageStyle(view, snapshotFlipX, snapshotFlipY)}
                     />
                   ) : (
                     <div className="flex h-full w-full flex-col items-center justify-center text-slate-400 text-xs gap-2">
@@ -511,12 +597,17 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                     {projectedKeys.quadPts.map((pt, idx) => {
                       const active = selectedCorner === idx;
                       const strokeCol = active ? '#F59E0B' : isLocked ? '#10B981' : '#38BDF8';
+                      const rowMate = projectedKeys.quadPts[idx ^ 1];
+                      const colMate = projectedKeys.quadPts[3 - idx];
+                      const badgeX = Math.max(2, Math.min(VIEWBOX_W - 30, pt.x < rowMate.x ? pt.x - 33 : pt.x + 5));
+                      const above = pt.y === colMate.y ? idx < 2 : pt.y < colMate.y;
+                      const badgeY = Math.max(2, Math.min(VIEWBOX_H - 20, above ? pt.y - 28 : pt.y + 10));
                       return (
                         <g key={idx}>
                           <circle
                             cx={pt.x}
                             cy={pt.y}
-                            r={active ? 22 : 16}
+                            r={active ? 9 : 6}
                             fill={active ? 'rgba(245,158,11,0.22)' : 'rgba(56,189,248,0.14)'}
                             stroke={strokeCol}
                             strokeWidth={active ? 3 : 2.2}
@@ -538,32 +629,48 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                             strokeWidth={1.8}
                           />
                           <circle cx={pt.x} cy={pt.y} r={3.5} fill="#FFFFFF" />
-                          <rect
-                            x={pt.x + 12}
-                            y={pt.y - 24}
-                            width={28}
-                            height={18}
-                            rx={5}
-                            fill="#090D16"
-                            fillOpacity={0.88}
-                            stroke={strokeCol}
-                            strokeWidth={1}
-                          />
-                          <text
-                            x={pt.x + 26}
-                            y={pt.y - 11.5}
-                            textAnchor="middle"
-                            fill="#F8FAFC"
-                            fontSize={10}
-                            fontWeight={700}
-                            fontFamily="monospace"
-                          >
-                            {CORNER_LABELS[idx]}
-                          </text>
+                          <g data-corner={idx} className="cursor-grab">
+                            <line x1={pt.x} y1={pt.y} x2={badgeX + 14} y2={badgeY + 9} stroke={strokeCol} pointerEvents="none" />
+                            <rect
+                              x={badgeX}
+                              y={badgeY}
+                              width={28}
+                              height={18}
+                              rx={5}
+                              fill="#090D16"
+                              fillOpacity={0.88}
+                              stroke={strokeCol}
+                              strokeWidth={1}
+                            />
+                            <text
+                              x={badgeX + 14}
+                              y={badgeY + 12.5}
+                              textAnchor="middle"
+                              fill="#F8FAFC"
+                              fontSize={10}
+                              fontWeight={700}
+                              fontFamily="monospace"
+                            >
+                              {CORNER_LABELS[idx]}
+                            </text>
+                          </g>
                         </g>
                       );
                     })}
                   </svg>
+                  {snapshotUrl && showLoupe && (
+                    <div className={`pointer-events-none absolute top-2 w-1/4 max-w-44 ${projectedKeys.quadPts[selectedCorner].x < VIEWBOX_W / 2 ? 'right-2' : 'left-2'}`}>
+                      <div className="relative aspect-video overflow-hidden rounded-md border border-amber-300 bg-slate-950 shadow-lg">
+                        <img src={snapshotUrl} alt="" className="absolute object-fill"
+                          style={previewImageStyle(loupeView, snapshotFlipX, snapshotFlipY)} />
+                        <span className="absolute left-1/2 top-0 h-full w-px bg-amber-300" />
+                        <span className="absolute left-0 top-1/2 h-px w-full bg-amber-300" />
+                        <span className="absolute bottom-0.5 right-1 bg-slate-950/80 px-1 text-[10px] text-white">
+                          {CORNER_LABELS[selectedCorner]} · 4× Lupe
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Fine-Adjustment Strip below the camera preview */}
@@ -574,7 +681,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                       <button
                         key={lbl}
                         type="button"
-                        onClick={() => setSelectedCorner(idx)}
+                        onClick={() => selectCorner(idx)}
                         className={`h-7 rounded-md px-2.5 font-mono text-[11px] font-semibold transition-colors ${
                           selectedCorner === idx
                             ? 'bg-amber-400/20 text-amber-200 border border-amber-400/50'
@@ -663,7 +770,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                   type="button"
                   disabled={!isConnected}
                   onClick={() => {
-                    onSendCommand({ action: 'setOptions', autoAruco: !autoAruco });
+                    onSendCommand({ action: 'setOptions', autoAruco: true, isLocked: false });
                   }}
                   className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border font-medium transition-colors disabled:opacity-40 ${
                     autoAruco
@@ -672,9 +779,19 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                   }`}
                 >
                   <ScanLine className="h-3.5 w-3.5" aria-hidden="true" />
-                  Auto-ArUco
+                  Auto-ArUco suchen
                 </button>
               </div>
+              {autoAruco && (
+                <button
+                  type="button"
+                  disabled={!isConnected}
+                  onClick={() => onSendCommand({ action: 'setOptions', autoAruco: false })}
+                  className="w-full rounded-lg border border-white/[0.09] py-1 text-xs text-slate-300 hover:bg-white/[0.08] disabled:opacity-40"
+                >
+                  Auto-ArUco ausschalten
+                </button>
+              )}
               <button
                 type="button"
                 disabled={!isConnected}
@@ -785,13 +902,13 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <span className="block font-semibold text-slate-200">Kamera spiegeln</span>
+                <span className="block font-semibold text-slate-200">Kamera ausrichten</span>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
                     disabled={!isConnected}
                     onClick={() =>
-                      onSendCommand({ action: 'setOptions', mirrorX: !mirrorX, mirrorY })
+                      changeOrientation(!mirrorX, mirrorY)
                     }
                     className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border font-medium transition-colors disabled:opacity-40 ${
                       mirrorX
@@ -806,7 +923,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                     type="button"
                     disabled={!isConnected}
                     onClick={() =>
-                      onSendCommand({ action: 'setOptions', mirrorX, mirrorY: !mirrorY })
+                      changeOrientation(mirrorX, !mirrorY)
                     }
                     className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border font-medium transition-colors disabled:opacity-40 ${
                       mirrorY
@@ -816,6 +933,15 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                   >
                     <FlipVertical2 className="h-3.5 w-3.5" aria-hidden="true" />
                     Spiegel Y
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isConnected}
+                    onClick={() => changeOrientation(!mirrorX, !mirrorY)}
+                    className="col-span-2 inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08] disabled:opacity-40"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    180° Drehen
                   </button>
                 </div>
               </div>

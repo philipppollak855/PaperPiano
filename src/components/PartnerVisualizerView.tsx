@@ -1973,6 +1973,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           setRemoteCalibState((prev) => ({
             ...st,
             snapshotJpg: st.snapshotJpg ?? prev?.snapshotJpg,
+            snapshotMirrorX: st.snapshotJpg ? st.snapshotMirrorX : prev?.snapshotMirrorX,
+            snapshotMirrorY: st.snapshotJpg ? st.snapshotMirrorY : prev?.snapshotMirrorY,
           }));
         },
       });

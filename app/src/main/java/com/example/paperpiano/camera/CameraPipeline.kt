@@ -124,7 +124,7 @@ class CameraPipeline(
         val resolutionSelector = androidx.camera.core.resolutionselector.ResolutionSelector.Builder()
             .setResolutionStrategy(
                 androidx.camera.core.resolutionselector.ResolutionStrategy(
-                    android.util.Size(768, 432),
+                    android.util.Size(1280, 720),
                     androidx.camera.core.resolutionselector.ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER,
                 )
             )
@@ -214,8 +214,6 @@ class CameraPipeline(
         // Pick a supported AF mode (respects Macro AF when available and avoids invalid AF requests)
         val afModes = info.getCameraCharacteristic(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
         val desiredAfMode = when {
-            lockAeAf && CaptureRequest.CONTROL_AF_MODE_OFF in afModes ->
-                CaptureRequest.CONTROL_AF_MODE_OFF
             macroMode && CaptureRequest.CONTROL_AF_MODE_MACRO in afModes ->
                 CaptureRequest.CONTROL_AF_MODE_MACRO
             macroMode && CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE in afModes ->

@@ -120,8 +120,11 @@ class MainActivity : ComponentActivity() {
     @Volatile
     private var isDownloadingUpdate: Boolean = false
 
+    private val pendingRemoteSnapshot = java.util.concurrent.atomic.AtomicBoolean()
     @Volatile
-    private var pendingRemoteSnapshot: Boolean = false
+    private var remoteArucoGeneration = 0
+    private var remoteArucoFrames = 0
+    private var remoteArucoAcceptedUpdate = false
 
     private class LumaSnapshot(val width: Int, val height: Int, val luma: FloatArray)
 
@@ -362,8 +365,7 @@ class MainActivity : ComponentActivity() {
                     if (!isDownloadingUpdate) {
                         val rawBitmap = imageProxy.toBitmap()
                         val rotation = imageProxy.imageInfo.rotationDegrees
-                        val mx = activeMirrorX
-                        val my = activeMirrorY
+                        val (mx, my) = synchronized(arucoHomography) { activeMirrorX to activeMirrorY }
 
                         // Transform source bitmap identically to PreviewView BEFORE ArUco, MediaPipe & Shadow analysis
                         val bitmap = transformCameraBitmap(rawBitmap, rotation, mx, my)
@@ -384,41 +386,61 @@ class MainActivity : ComponentActivity() {
                         if (autoArucoEnabled && !arucoHomography.isLocked) {
                             arucoFrameSkip = (arucoFrameSkip + 1) % 2
                             if (arucoFrameSkip == 0) {
+                                val frameLayoutVersion = keyboardLayoutVersion
+                                val searchGeneration = remoteArucoGeneration
                                 val rgba = Mat()
                                 val gray = Mat()
-                                Utils.bitmapToMat(bitmap, rgba)
-                                Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                                val frameLayoutVersion = keyboardLayoutVersion
-                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
-                                rgba.release()
-                                gray.release()
-                                val updatedCorners = if (res.updated) arucoHomography.corners else null
-                                synchronized(mapperLock) {
-                                    if (frameLayoutVersion == keyboardLayoutVersion) {
-                                        keyboardMapper.cameraTiltDeg = res.estimatedTiltDeg
+                                val res = try {
+                                    Utils.bitmapToMat(bitmap, rgba)
+                                    Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
+                                    synchronized(arucoHomography) {
+                                        if (mx == activeMirrorX && my == activeMirrorY && autoArucoEnabled &&
+                                            !arucoHomography.isLocked && searchGeneration == remoteArucoGeneration
+                                        ) {
+                                            arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height, mx xor my)
+                                        } else null
                                     }
+                                } finally {
+                                    rgba.release()
+                                    gray.release()
                                 }
-                                runOnUiThread {
-                                    if (frameLayoutVersion != keyboardLayoutVersion) return@runOnUiThread
-                                    visibleMarkerIds = res.visibleMarkerIds
-                                    linesLocked = res.linesLocked
-                                    cameraTiltDeg = res.estimatedTiltDeg
-                                    if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
-                                        setMirrorState(
-                                            newX = activeMirrorX xor res.requestFlipX,
-                                            newY = activeMirrorY xor res.requestFlipY,
-                                        )
-                                        arucoHomography.resetMemory()
-                                    } else if (updatedCorners != null) {
-                                        quadCorners = updatedCorners
+                                val updatedCorners = if (res?.updated == true) arucoHomography.corners else null
+                                if (res != null) {
+                                    runOnUiThread {
+                                        if (frameLayoutVersion != keyboardLayoutVersion || mx != activeMirrorX ||
+                                            my != activeMirrorY || !autoArucoEnabled || arucoHomography.isLocked ||
+                                            searchGeneration != remoteArucoGeneration
+                                        ) return@runOnUiThread
+                                        visibleMarkerIds = res.visibleMarkerIds
+                                        linesLocked = res.linesLocked
+                                        cameraTiltDeg = res.estimatedTiltDeg
+                                        synchronized(mapperLock) { keyboardMapper.cameraTiltDeg = res.estimatedTiltDeg }
+                                        if (autoMirrorEnabled && (res.requestFlipX || res.requestFlipY)) {
+                                            setMirrorState(
+                                                newX = activeMirrorX xor res.requestFlipX,
+                                                newY = activeMirrorY xor res.requestFlipY,
+                                            )
+                                        } else if (updatedCorners != null) {
+                                            quadCorners = updatedCorners
+                                        }
+                                        if (remoteArucoFrames > 0) {
+                                            remoteArucoFrames--
+                                            remoteArucoAcceptedUpdate = remoteArucoAcceptedUpdate || res.updated || res.linesLocked
+                                            if (remoteArucoFrames == 0 ||
+                                                (remoteArucoFrames <= 36 && remoteArucoAcceptedUpdate &&
+                                                    (res.linesLocked || remoteArucoFrames <= 26))
+                                            ) {
+                                                remoteArucoFrames = 0
+                                                pendingRemoteSnapshot.set(true)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
-                        if (pendingRemoteSnapshot && partnerStream.isConnected) {
-                            pendingRemoteSnapshot = false
+                        if (partnerStream.isConnected && pendingRemoteSnapshot.getAndSet(false)) {
                             val jpgB64 = encodeRemotePreviewJpeg(bitmap)
-                            sendRemoteCalibState(jpgB64)
+                            runOnUiThread { sendRemoteCalibState(jpgB64, mx, my) }
                         }
                         handTracker.detectAsync(bitmap, ts)
 
@@ -494,7 +516,7 @@ class MainActivity : ComponentActivity() {
                 onToggleTorch = {
                     val next = !torchEnabled
                     torchEnabled = cameraPipeline.setTorchEnabled(next) && next
-                    if (partnerStream.isConnected) pendingRemoteSnapshot = true
+                    if (partnerStream.isConnected) pendingRemoteSnapshot.set(true)
                 },
                 paperCalibrated = paperCalibrated,
                 paperCalibCountdownSec = paperCalibCountdownSec,
@@ -614,7 +636,7 @@ class MainActivity : ComponentActivity() {
                                     partnerLinkState = state
                                     partnerCode = code
                                     if (state == PartnerLinkState.PAIRED) {
-                                        pendingRemoteSnapshot = true
+                                        pendingRemoteSnapshot.set(true)
                                     }
                                 }
                             },
@@ -658,8 +680,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setMirrorState(newX: Boolean, newY: Boolean) {
-        activeMirrorX = newX
-        activeMirrorY = newY
+        synchronized(arucoHomography) {
+            arucoHomography.reorient(activeMirrorX != newX, activeMirrorY != newY)
+            activeMirrorX = newX
+            activeMirrorY = newY
+        }
+        quadCorners = arucoHomography.corners
+        linesLocked = arucoHomography.linesLocked
         mirrorX = newX
         mirrorY = newY
     }
@@ -1034,15 +1061,25 @@ class MainActivity : ComponentActivity() {
 
     private fun encodeRemotePreviewJpeg(bitmap: Bitmap): String? {
         return runCatching {
-            val targetW = 480
-            val targetH = ((bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1)) * targetW)
-                .toInt().coerceIn(180, 360)
-            val scaled = Bitmap.createScaledBitmap(bitmap, targetW, targetH, true)
-            val baos = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 48, baos)
-            if (scaled !== bitmap) scaled.recycle()
-            val bytes = baos.toByteArray()
-            if (bytes.size > 48_000) null else Base64.encodeToString(bytes, Base64.NO_WRAP)
+            val longEdge = maxOf(bitmap.width, bitmap.height)
+            val buffer = ByteArrayOutputStream()
+            for (maxEdge in intArrayOf(1280, 960, 720)) {
+                val scaled = if (longEdge <= maxEdge) bitmap else Bitmap.createScaledBitmap(
+                    bitmap, maxOf(1, bitmap.width * maxEdge / longEdge),
+                    maxOf(1, bitmap.height * maxEdge / longEdge), true,
+                )
+                try {
+                    for (quality in intArrayOf(84, 78, 68)) {
+                        buffer.reset()
+                        if (scaled.compress(Bitmap.CompressFormat.JPEG, quality, buffer) &&
+                            buffer.size() <= 90_000
+                        ) return Base64.encodeToString(buffer.toByteArray(), Base64.NO_WRAP)
+                    }
+                } finally {
+                    if (scaled !== bitmap) scaled.recycle()
+                }
+            }
+            null
         }.getOrNull()
     }
 
@@ -1076,12 +1113,14 @@ class MainActivity : ComponentActivity() {
         if (partnerStream.isConnected) sendRemoteCalibState(null)
     }
 
-    private fun sendRemoteCalibState(snapshotJpgBase64: String?) {
-        val c = arucoHomography.corners
+    private fun sendRemoteCalibState(snapshotJpgBase64: String?, snapshotX: Boolean = false, snapshotY: Boolean = false) {
+        val (c, basisX, basisY) = synchronized(arucoHomography) {
+            Triple(arucoHomography.corners, activeMirrorX, activeMirrorY)
+        }
         if (c.size != 4) return
         val cornersJson = c.joinToString(",") { "[${"%.4f".format(java.util.Locale.US, it.x)},${"%.4f".format(java.util.Locale.US, it.y)}]" }
-        val snapPart = if (snapshotJpgBase64 != null) ""","snapshotJpg":"$snapshotJpgBase64"""" else ""
-        val body = """{"type":"calibState","corners":[$cornersJson],"keyboardSize":$keyboardSize,"isLocked":$isLocked,"autoAruco":$autoArucoEnabled,"mirrorX":$activeMirrorX,"mirrorY":$activeMirrorY,"torch":$torchEnabled,"micTrigger":$micTriggerEnabled,"sensitivity":${"%.2f".format(java.util.Locale.US, sensitivity)},"paperCalibrated":$paperCalibrated,"linesLocked":$linesLocked,"tiltDeg":${cameraTiltDeg.toInt()}$snapPart"""
+        val snapPart = if (snapshotJpgBase64 != null) ""","snapshotJpg":"$snapshotJpgBase64","snapshotMirrorX":$snapshotX,"snapshotMirrorY":$snapshotY""" else ""
+        val body = """{"type":"calibState","corners":[$cornersJson],"keyboardSize":$keyboardSize,"isLocked":$isLocked,"autoAruco":$autoArucoEnabled,"mirrorX":$basisX,"mirrorY":$basisY,"torch":$torchEnabled,"micTrigger":$micTriggerEnabled,"sensitivity":${"%.2f".format(java.util.Locale.US, sensitivity)},"paperCalibrated":$paperCalibrated,"linesLocked":$linesLocked,"tiltDeg":${cameraTiltDeg.toInt()}$snapPart"""
         partnerStream.sendCalibState(body)
     }
 
@@ -1092,21 +1131,24 @@ class MainActivity : ComponentActivity() {
             runOnUiThread {
                 when (action) {
                     "requestState" -> {
-                        pendingRemoteSnapshot = true
+                        pendingRemoteSnapshot.set(true)
                     }
                     "setCorners" -> {
                         val arr = obj.optJSONArray("corners") ?: return@runOnUiThread
                         if (arr.length() == 4) {
                             val pts = ArrayList<Point2f>(4)
+                            val invertX = obj.optBoolean("mirrorX", activeMirrorX) != activeMirrorX
+                            val invertY = obj.optBoolean("mirrorY", activeMirrorY) != activeMirrorY
                             for (i in 0 until 4) {
                                 val pair = arr.optJSONArray(i) ?: return@runOnUiThread
                                 val x = pair.optDouble(0, 0.5).toFloat().coerceIn(0.005f, 0.995f)
                                 val y = pair.optDouble(1, 0.5).toFloat().coerceIn(0.005f, 0.995f)
-                                pts.add(Point2f(x, y))
+                                pts.add(Point2f(if (invertX) 1f - x else x, if (invertY) 1f - y else y))
                             }
                             val wasLocked = arucoHomography.isLocked
                             arucoHomography.isLocked = false
                             autoArucoEnabled = false
+                            remoteArucoFrames = 0
                             visibleMarkerIds = emptySet()
                             linesLocked = false
                             arucoHomography.updateManualCorners(pts)
@@ -1124,6 +1166,7 @@ class MainActivity : ComponentActivity() {
                             arucoHomography.isLocked = isLocked
                             cameraPipeline.setFocusAndExposureLock(isLocked)
                             if (isLocked) {
+                                remoteArucoFrames = 0
                                 saveCorners(quadCorners)
                                 latestLumaSnapshot?.let {
                                     referenceLumaSnapshot = it
@@ -1133,11 +1176,20 @@ class MainActivity : ComponentActivity() {
                         }
                         if (obj.has("autoAruco")) {
                             val nextAuto = obj.optBoolean("autoAruco", autoArucoEnabled)
-                            autoArucoEnabled = nextAuto
+                            synchronized(arucoHomography) {
+                                autoArucoEnabled = nextAuto
+                                remoteArucoGeneration++
+                                if (nextAuto) {
+                                    arucoHomography.isLocked = false
+                                    arucoHomography.resetMemory()
+                                }
+                            }
+                            remoteArucoFrames = if (nextAuto) 42 else 0
+                            remoteArucoAcceptedUpdate = false
                             if (nextAuto) {
                                 isLocked = false
-                                arucoHomography.isLocked = false
-                                arucoHomography.resetMemory()
+                                linesLocked = false
+                                visibleMarkerIds = emptySet()
                                 cameraPipeline.setFocusAndExposureLock(false)
                             }
                         }
@@ -1146,7 +1198,6 @@ class MainActivity : ComponentActivity() {
                             val ny = obj.optBoolean("mirrorY", mirrorY)
                             autoMirrorEnabled = false
                             setMirrorState(nx, ny)
-                            arucoHomography.resetMemory()
                             referenceLumaSnapshot = null
                             hasReferenceBoard = false
                             needSnapshot = true
@@ -1166,10 +1217,9 @@ class MainActivity : ComponentActivity() {
                             keyboardMapper.sensitivity = sensitivity
                         }
                         if (needSnapshot) {
-                            pendingRemoteSnapshot = true
-                        } else {
-                            sendRemoteCalibState(null)
+                            pendingRemoteSnapshot.set(true)
                         }
+                        sendRemoteCalibState(null)
                     }
                     "captureRef" -> {
                         latestLumaSnapshot?.let {
@@ -1195,7 +1245,8 @@ class MainActivity : ComponentActivity() {
                         quadCorners = arucoHomography.corners
                         cameraPipeline.setFocusAndExposureLock(false)
                         clearSavedCorners()
-                        pendingRemoteSnapshot = true
+                        remoteArucoFrames = 0
+                        pendingRemoteSnapshot.set(true)
                     }
                     "setGuideNotes" -> {
                         fun parseIntSet(key: String): Set<Int> {

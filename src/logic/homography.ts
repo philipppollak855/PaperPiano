@@ -3,6 +3,22 @@ export interface Point2D {
   y: number;
 }
 
+export interface PreviewViewport {
+  x: number;
+  y: number;
+  zoom: number;
+}
+
+export function mirrorPreviewPoint(point: Point2D, flipX: boolean, flipY: boolean): Point2D {
+  return { x: flipX ? 1 - point.x : point.x, y: flipY ? 1 - point.y : point.y };
+}
+
+export function mapPreviewPoint(point: Point2D, view: PreviewViewport, inverse = false): Point2D {
+  return inverse
+    ? { x: point.x / view.zoom + view.x, y: point.y / view.zoom + view.y }
+    : { x: (point.x - view.x) * view.zoom, y: (point.y - view.y) * view.zoom };
+}
+
 /** 3x3 row-major homography matrix [h0, h1, h2, h3, h4, h5, h6, h7, h8] */
 export type Matrix3x3 = readonly [
   number, number, number,
@@ -134,7 +150,7 @@ export function isValidConvexQuad(corners: QuadCorners): boolean {
   if (corners.some(({ x, y }) => !Number.isFinite(x) || !Number.isFinite(y))) return false;
   const edges = corners.map((p, i) => Math.hypot(p.x - corners[(i + 1) % 4].x, p.y - corners[(i + 1) % 4].y));
   const span = Math.max(...edges);
-  if (span < 0.02 || Math.min(...edges) < 0.02 * span) return false;
+  if (span < 0.02 || Math.min(...edges) < 0.01 * span) return false;
   if (Math.min(edges[0], edges[2]) < Math.max(edges[0], edges[2]) * 0.16) return false;
   let sign = 0;
   let signedArea2 = 0;
@@ -149,7 +165,7 @@ export function isValidConvexQuad(corners: QuadCorners): boolean {
     if (sign === 0) sign = currentSign;
     else if (sign !== currentSign) return false;
   }
-  return Math.abs(signedArea2) >= span * span * 0.02;
+  return Math.abs(signedArea2) >= span * span * 0.015;
 }
 
 export function projectFingertipToKeyboard(
