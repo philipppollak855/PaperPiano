@@ -4,6 +4,8 @@ import com.example.paperpiano.logic.KeyboardMapper
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.Mat
+import org.opencv.core.MatOfInt
+import org.opencv.core.MatOfPoint
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
 import org.opencv.core.Size
@@ -45,7 +47,7 @@ data class ArucoUpdateResult(
 class ArucoHomography(initialKeyboardSize: Int = 61) {
     private val dictionary = Objdetect.getPredefinedDictionary(Objdetect.DICT_4X4_50)
     private val detector = ArucoDetector(dictionary, createTunedParameters())
-    private val localContrast = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
+    private val stripKernel = Imgproc.getStructuringElement(Imgproc.MORPH_RECT, Size(7.0, 3.0))
 
     @Volatile
     var isLocked: Boolean = false
@@ -82,6 +84,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     private var pendingQuadFrames = 0
     private var lineConfidence = 0
     private var frameAspect = 16f / 9f
+    private var analysisFrame = 0
 
     private var refinementOffsets: List<Point2f>? = null
 
@@ -122,8 +125,8 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             set_minMarkerPerimeterRate(0.005)
             set_maxMarkerPerimeterRate(4.0)
             set_adaptiveThreshWinSizeMin(3)
-            set_adaptiveThreshWinSizeMax(39)
-            set_adaptiveThreshWinSizeStep(6)
+            set_adaptiveThreshWinSizeMax(23)
+            set_adaptiveThreshWinSizeStep(10)
             set_adaptiveThreshConstant(7.0)
             set_polygonalApproxAccuracyRate(0.025)
             set_minCornerDistanceRate(0.008)
@@ -142,6 +145,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         refinementOffsets = null
         lineConfidence = 0
         linesLocked = false
+        analysisFrame = 0
         clearPendingCandidate()
     }
 
@@ -188,11 +192,14 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     }
 
     @Synchronized
-    fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int, reflected: Boolean): ArucoUpdateResult {
-        if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
+    fun detectAndUpdate(grayMat: Mat, reflected: Boolean): ArucoUpdateResult {
+        if (grayMat.empty() || isLocked) {
             clearPendingCandidate()
             return ArucoUpdateResult(false, emptySet(), 0, linesLocked, estimatedTiltDeg)
         }
+        val frameWidth = grayMat.cols()
+        val frameHeight = grayMat.rows()
+        analysisFrame = (analysisFrame + 1) % 4
         frameAspect = frameWidth.toFloat() / frameHeight
 
         val detections = mutableMapOf<Int, List<Point2f>>()
@@ -222,16 +229,6 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                 detect(decodeImage)
             } catch (_: Exception) {
             }
-            if (detections.size < 4) {
-                val normalized = Mat()
-                try {
-                    localContrast.apply(decodeImage, normalized)
-                    detect(normalized)
-                } catch (_: Exception) {
-                } finally {
-                    normalized.release()
-                }
-            }
         } finally {
             if (reflected) decodeImage.release()
         }
@@ -257,12 +254,6 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
         val visibleIds = detections.keys
         val validCount = visibleIds.size
-        if (isLocked || validCount < 3 || (validCount == 3 && hasCalibratedQuad)) {
-            clearPendingCandidate()
-            if (!isLocked && validCount < 3) updateLineConfidence(false)
-            return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
-        }
-
         val topLineDir = unitVector(active[0]?.innerEdgeCorner, active[1]?.innerEdgeCorner)
         val bottomLineDir = unitVector(active[3]?.innerEdgeCorner, active[2]?.innerEdgeCorner)
 
@@ -282,12 +273,18 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             )
         }
 
-        if (validCount == 3) {
+        if (validCount == 3 && !hasCalibratedQuad) {
             val missing = resolved.indexOfFirst { it == null }
             resolved[missing] = completeInitialQuad(resolved, active, missing)
         }
 
-        val markerQuad = resolved.filterNotNull()
+        val stripQuad = if (validCount < 4 && (!linesLocked || analysisFrame == 0)) {
+            findShallowStrip(grayMat, resolved, reflected)
+        } else null
+        if (linesLocked && validCount < 4 && analysisFrame != 0) {
+            return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
+        }
+        val markerQuad = stripQuad ?: resolved.filterNotNull()
         if (!isValidConvexQuad(markerQuad)) {
             clearPendingCandidate()
             updateLineConfidence(false)
@@ -300,13 +297,17 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             if (wantFlipX) 1f - point.x else point.x,
             if (wantFlipY) 1f - point.y else point.y,
         )
-        val refinementImage = if (wantFlipX || wantFlipY) Mat() else grayMat
+        val refine = stripQuad == null && (!linesLocked || analysisFrame == 0 ||
+            quadDistance(corners, markerQuad) > QUAD_JUMP_THRESHOLD)
+        val refinementImage = if (refine && (wantFlipX || wantFlipY)) Mat() else grayMat
         val (measuredQuad, measuredLinesOk) = try {
             if (refinementImage !== grayMat) {
                 Core.flip(grayMat, refinementImage, if (!wantFlipY) 1 else if (wantFlipX) -1 else 0)
             }
-            val (quad, matched) = refineWithPrintedLines(refinementImage, frameWidth, frameHeight, markerQuad.map(::upright))
-            Pair(quad.map(::upright), matched)
+            if (refine) {
+                val (quad, matched) = refineWithPrintedLines(refinementImage, frameWidth, frameHeight, markerQuad.map(::upright))
+                Pair(quad.map(::upright), matched)
+            } else Pair(markerQuad, false)
         } finally {
             if (refinementImage !== grayMat) refinementImage.release()
         }
@@ -319,7 +320,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         } else {
             refinementOffsets
         }
-        val corrected = if (nextOffsets != null) {
+        val corrected = if (nextOffsets != null && stripQuad == null) {
             List(4) { i -> Point2f(markerQuad[i].x + nextOffsets[i].x, markerQuad[i].y + nextOffsets[i].y) }
         } else {
             markerQuad
@@ -327,7 +328,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         val candidate = if (isValidConvexQuad(corrected)) corrected else markerQuad
         val movement = quadDistance(corners, candidate)
         val jump = hasCalibratedQuad && movement > QUAD_JUMP_THRESHOLD
-        if (jump && !confirmJump(candidate)) {
+        if ((jump || (stripQuad != null && !hasCalibratedQuad)) && !confirmJump(candidate)) {
             pendingFlipFrames = 0
             return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
         }
@@ -337,7 +338,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         }
 
         refinementOffsets = nextOffsets
-        updateLineConfidence(measuredLinesOk)
+        if (refine || stripQuad != null) updateLineConfidence(measuredLinesOk || stripQuad != null)
         val updated = if (!hasCalibratedQuad || movement >= QUAD_DEADBAND) {
             val blended = if (hasCalibratedQuad) {
                 List(4) { i -> lerpPoint(corners[i], candidate[i], QUAD_ALPHA) }
@@ -368,6 +369,80 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         }
         return ArucoUpdateResult(updated, visibleIds, validCount, linesLocked, estimatedTiltDeg,
             requestFlip && wantFlipX, requestFlip && wantFlipY)
+    }
+
+    private fun findShallowStrip(
+        gray: Mat,
+        markerCorners: Array<Point2f?>,
+        reflected: Boolean,
+    ): List<Point2f>? {
+        val w = gray.cols()
+        val h = gray.rows()
+        val paper = Mat()
+        val hierarchy = Mat()
+        val contours = ArrayList<MatOfPoint>()
+        try {
+            Imgproc.threshold(gray, paper, 0.0, 255.0, Imgproc.THRESH_BINARY or Imgproc.THRESH_OTSU)
+            Imgproc.morphologyEx(paper, paper, Imgproc.MORPH_CLOSE, stripKernel)
+            Imgproc.findContours(paper, contours, hierarchy, Imgproc.RETR_LIST, Imgproc.CHAIN_APPROX_SIMPLE)
+            val possible = contours.mapNotNull { contour ->
+                val rect = Imgproc.boundingRect(contour)
+                if (rect.width < w * 0.28 || rect.height < 5 || rect.height > h * 0.28 ||
+                    rect.width < rect.height * 3 || rect.x < 1 || rect.y < 1 ||
+                    rect.x + rect.width >= w || rect.y + rect.height >= h
+                ) null else contour to Imgproc.contourArea(contour)
+            }.sortedByDescending { it.second }.take(4)
+            if (possible.isEmpty()) return null
+
+            val pixels = ByteArray(w * h)
+            gray.get(0, 0, pixels)
+            var best: List<Point2f>? = null
+            var bestScore = 0.52f
+            for ((contour, _) in possible) {
+                val hull = MatOfInt()
+                val curve = MatOfPoint2f()
+                val polygon = MatOfPoint2f()
+                val points = try {
+                    Imgproc.convexHull(contour, hull)
+                    val outline = contour.toArray()
+                    curve.fromList(hull.toArray().map { outline[it] })
+                    Imgproc.approxPolyDP(curve, polygon, 1.8, true)
+                    polygon.toArray()
+                } finally {
+                    hull.release()
+                    curve.release()
+                    polygon.release()
+                }
+                if (points.size != 4) continue
+                val sides = points.sortedBy { it.x }.chunked(2).map { side -> side.sortedBy { it.y } }
+                val (tl, bl) = sides[0]
+                val (tr, br) = sides[1]
+                fun norm(p: Point) = Point2f((p.x / w).toFloat(), (p.y / h).toFloat())
+                val upright = listOf(norm(tl), norm(tr), norm(br), norm(bl))
+                if (!isValidConvexQuad(upright)) continue
+                for (rotated in listOf(false, true)) {
+                    val ordered = List(4) { i ->
+                        val index = if (reflected) i xor 1 else i
+                        upright[(index + if (rotated) 2 else 0) % 4]
+                    }
+                    if (markerCorners.indices.any { i ->
+                        val marker = markerCorners[i]
+                        marker != null && hypot(marker.x - ordered[i].x, marker.y - ordered[i].y) > 0.045f
+                    }) continue
+                    val project = computeHomographyArrays(ordered)?.first ?: continue
+                    val match = measureBlackKeyColumnAlignment(pixels, w, h, project, stripSearch = true) ?: continue
+                    if (match.correlation > bestScore) {
+                        best = ordered
+                        bestScore = match.correlation
+                    }
+                }
+            }
+            return best
+        } finally {
+            paper.release()
+            hierarchy.release()
+            contours.forEach { it.release() }
+        }
     }
 
     private fun confirmJump(candidate: List<Point2f>): Boolean {
@@ -624,12 +699,15 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     /**
      * Correlates the printed black-key columns with the active keyboard profile.
      */
+    private data class KeyAlignment(val shift: Float, val scale: Float, val correlation: Float)
+
     private fun measureBlackKeyColumnAlignment(
         gray: ByteArray,
         w: Int,
         h: Int,
         hMat: DoubleArray,
-    ): Pair<Float, Float>? {
+        stripSearch: Boolean = false,
+    ): KeyAlignment? {
         val idealBlackKeyMask = blackKeyProfiles.getValue(profileKeyboardSize)
         val bins = idealBlackKeyMask.size
         val observed = FloatArray(bins)
@@ -667,7 +745,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             meanObs += contrast
             validBins++
         }
-        if (validBins < bins * 0.85f) return null
+        if (validBins < bins * 0.85f || (stripSearch && meanObs < validBins * 0.035f)) return null
         meanObs /= bins
 
         var varObs = 0f
@@ -684,9 +762,9 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         var bestScale = 1f
 
         // Coarse-to-fine search over small shift (±0.014 u) and scale (±0.012)
-        val scales = floatArrayOf(0.990f, 0.995f, 1.000f, 1.005f, 1.010f)
+        val scales = if (stripSearch) floatArrayOf(1f) else floatArrayOf(0.990f, 0.995f, 1.000f, 1.005f, 1.010f)
         for (sc in scales) {
-            for (shIdx in -8..8) {
+            for (shIdx in -8..8 step if (stripSearch) 2 else 1) {
                 val sh = shIdx * 0.0017f
                 var dot = 0f
                 var normT = 0f
@@ -711,7 +789,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             }
         }
 
-        return if (bestCorr > 0.46f) Pair(bestShift, bestScale) else null
+        return if (bestCorr > 0.46f) KeyAlignment(bestShift, bestScale, bestCorr) else null
     }
 
     private fun buildIdealBlackKeyProfile(keyboardSize: Int): FloatArray {

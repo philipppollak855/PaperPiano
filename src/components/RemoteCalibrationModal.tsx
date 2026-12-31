@@ -23,6 +23,7 @@ import {
   applyHomography,
   computeUnitToQuadHomography,
   isValidConvexQuad,
+  isPreviewKeyboardUpsideDown,
   mapPreviewPoint,
   mirrorPreviewPoint,
   type Point2D,
@@ -74,7 +75,7 @@ function previewImageStyle(view: PreviewViewport, flipX: boolean, flipY: boolean
     width: `${view.zoom * 100}%`,
     height: `${view.zoom * 100}%`,
     maxWidth: 'none',
-    transform: `scale(${flipX ? -1 : 1}, ${flipY ? -1 : 1})`,
+    transform: `scale(${flipX !== Boolean(view.rotate180) ? -1 : 1}, ${flipY !== Boolean(view.rotate180) ? -1 : 1})`,
   };
 }
 
@@ -121,6 +122,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
     y: calibState?.mirrorY ?? false,
   }));
   const editMirrorRef = useRef(editMirror);
+  const manualViewRotationRef = useRef(false);
 
   const svgRef = useRef<SVGSVGElement | null>(null);
   const dragModeRef = useRef<
@@ -139,16 +141,29 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
     if (dragModeRef.current.kind === 'none') {
       const flipX = editMirrorRef.current.x !== calibState.mirrorX;
       const flipY = editMirrorRef.current.y !== calibState.mirrorY;
+      const [ol, or, ur, ul] = calibState.corners;
+      const point = ([x, y]: [number, number]) => ({ x, y });
+      const autoRotate = !manualViewRotationRef.current && (calibState.linesLocked || calibState.isLocked)
+        ? isPreviewKeyboardUpsideDown([point(ol), point(or), point(ur), point(ul)], calibState.mirrorX, calibState.mirrorY)
+        : undefined;
       if (flipX || flipY) {
         const next = { x: calibState.mirrorX, y: calibState.mirrorY };
         editMirrorRef.current = next;
         setEditMirror(next);
+      }
+      if (flipX || flipY || autoRotate !== undefined) {
         setView((prev) => {
-          const origin = mirrorPreviewPoint(prev, flipX, flipY);
+          const rotate180 = autoRotate ?? Boolean(prev.rotate180);
+          const rotateChanged = Boolean(prev.rotate180) !== rotate180;
+          const moveX = flipX !== rotateChanged;
+          const moveY = flipY !== rotateChanged;
+          if (!moveX && !moveY && !rotateChanged) return prev;
+          const origin = mirrorPreviewPoint(prev, moveX, moveY);
           return {
-            x: origin.x - (flipX ? 1 / prev.zoom : 0),
-            y: origin.y - (flipY ? 1 / prev.zoom : 0),
+            x: origin.x - (moveX ? 1 / prev.zoom : 0),
+            y: origin.y - (moveY ? 1 / prev.zoom : 0),
             zoom: prev.zoom,
+            rotate180,
           };
         });
       }
@@ -203,7 +218,12 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
     const zoom = mode === 'auto' ? Math.max(1, Math.min(3, 0.55 / Math.max(0.01, maxY - minY))) : Number(mode);
     const half = 0.5 / zoom;
     const origin = (center: number) => Math.min(1 - 2 * half, Math.max(0, center - half));
-    setView({ x: origin(corners[index][0]), y: origin((minY + maxY) / 2), zoom });
+    setView((prev) => ({
+      ...prev,
+      x: origin(prev.rotate180 ? 1 - corners[index][0] : corners[index][0]),
+      y: origin(prev.rotate180 ? 1 - (minY + maxY) / 2 : (minY + maxY) / 2),
+      zoom,
+    }));
   }, []);
 
   const selectCorner = useCallback((index: number) => {
@@ -222,12 +242,12 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
         [...curr[3]] as [number, number],
       ];
       next[selectedCorner] = [
-        clampNorm(next[selectedCorner][0] + dx),
-        clampNorm(next[selectedCorner][1] + dy),
+        clampNorm(next[selectedCorner][0] + (view.rotate180 ? -dx : dx)),
+        clampNorm(next[selectedCorner][1] + (view.rotate180 ? -dy : dy)),
       ];
       pushCorners(next, true);
     },
-    [selectedCorner, pushCorners]
+    [selectedCorner, pushCorners, view.rotate180]
   );
 
   // Keyboard arrow fine-tuning while modal is open
@@ -416,8 +436,19 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
     : null;
   const snapshotFlipX = editMirror.x !== (calibState?.snapshotMirrorX ?? mirrorX);
   const snapshotFlipY = editMirror.y !== (calibState?.snapshotMirrorY ?? mirrorY);
-  const [loupeX, loupeY] = localCorners[selectedCorner];
-  const loupeView = { x: loupeX - 0.125, y: loupeY - 0.125, zoom: 4 };
+  const [cornerX, cornerY] = localCorners[selectedCorner];
+  const loupeCenter = mirrorPreviewPoint({ x: cornerX, y: cornerY }, Boolean(view.rotate180), Boolean(view.rotate180));
+  const loupeView = { x: loupeCenter.x - 0.125, y: loupeCenter.y - 0.125, zoom: 4, rotate180: view.rotate180 };
+  const rotateView = () => {
+    if (dragModeRef.current.kind !== 'none') return;
+    manualViewRotationRef.current = true;
+    setView((prev) => ({
+      x: 1 - prev.x - 1 / prev.zoom,
+      y: 1 - prev.y - 1 / prev.zoom,
+      zoom: prev.zoom,
+      rotate180: !prev.rotate180,
+    }));
+  };
   const changeOrientation = (x: boolean, y: boolean) => {
     if (dragModeRef.current.kind !== 'none') return;
     onSendCommand({ action: 'setOptions', mirrorX: x, mirrorY: y });
@@ -936,12 +967,12 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={!isConnected}
-                    onClick={() => changeOrientation(!mirrorX, !mirrorY)}
+                    aria-pressed={Boolean(view.rotate180)}
+                    onClick={rotateView}
                     className="col-span-2 inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08] disabled:opacity-40"
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    180° Drehen
+                    Ansicht 180° drehen
                   </button>
                 </div>
               </div>
