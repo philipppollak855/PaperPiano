@@ -6,10 +6,13 @@ import org.opencv.core.Core
 import org.opencv.core.Mat
 import org.opencv.core.MatOfPoint2f
 import org.opencv.core.Point
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 import org.opencv.objdetect.ArucoDetector
 import org.opencv.objdetect.DetectorParameters
 import org.opencv.objdetect.Objdetect
 import kotlin.math.abs
+import kotlin.math.asin
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -17,6 +20,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 data class Point2f(val x: Float, val y: Float)
+
+data class FingertipProjection(val u: Float, val v: Float, val verticalScale: Float, val nearEdgeDirection: Float)
 
 data class ArucoUpdateResult(
     val updated: Boolean,
@@ -41,6 +46,7 @@ data class ArucoUpdateResult(
 class ArucoHomography(initialKeyboardSize: Int = 61) {
     private val dictionary = Objdetect.getPredefinedDictionary(Objdetect.DICT_4X4_50)
     private val detector = ArucoDetector(dictionary, createTunedParameters())
+    private val localContrast = Imgproc.createCLAHE(2.0, Size(8.0, 8.0))
 
     @Volatile
     var isLocked: Boolean = false
@@ -64,10 +70,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     // Immutable lock-free 3x3 projective matrices (row-major 9 doubles)
     @Volatile
-    private var hUnitToScreen: DoubleArray? = null
-
-    @Volatile
-    private var hScreenToUnit: DoubleArray? = null
+    private var transform: Pair<DoubleArray, DoubleArray>? = null
 
     private data class TrackedMarker(
         val innerEdgeCorner: Point2f,
@@ -77,6 +80,10 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     )
 
     private val trackedMarkers = arrayOfNulls<TrackedMarker>(4)
+    private var lastCompleteQuad: List<Point2f>? = null
+    private var lastCompleteMs = 0L
+    private var lineConfidence = 0
+    private var frameAspect = 16f / 9f
 
     // Smoothed sub-key alignment from black-key column line correlation
     private var smoothKeyShiftU: Float = 0f
@@ -93,7 +100,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     companion object {
         private const val MARKER_TO_KB_GAP_RATIO = 0.146f
-        private const val MARKER_MEMORY_MS = 20_000L
+        private const val MARKER_MEMORY_MS = 900L
         private const val FLIP_COOLDOWN_MS = 1_200L
         private const val KEY_PROFILE_BINS_PER_WHITE_KEY = 8
     }
@@ -107,11 +114,13 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             set_minMarkerPerimeterRate(0.008)
             set_maxMarkerPerimeterRate(4.0)
             set_adaptiveThreshWinSizeMin(3)
-            set_adaptiveThreshWinSizeMax(27)
+            set_adaptiveThreshWinSizeMax(39)
             set_adaptiveThreshWinSizeStep(6)
             set_adaptiveThreshConstant(7.0)
             set_polygonalApproxAccuracyRate(0.05)
-            set_minCornerDistanceRate(0.02)
+            set_minCornerDistanceRate(0.012)
+            set_perspectiveRemovePixelPerCell(8)
+            set_perspectiveRemoveIgnoredMarginPerCell(0.25)
             set_minDistanceToBorder(1)
             set_errorCorrectionRate(0.8)
             set_cornerRefinementMethod(Objdetect.CORNER_REFINE_SUBPIX)
@@ -120,12 +129,15 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         }
     }
 
+    @Synchronized
     fun resetMemory() {
         for (i in 0..3) {
             trackedMarkers[i] = null
         }
         smoothKeyShiftU = 0f
         smoothKeyScaleU = 1f
+        lastCompleteQuad = null
+        lineConfidence = 0
         linesLocked = false
         pendingFlipX = false
         pendingFlipY = false
@@ -137,6 +149,8 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         if (newCorners.size != 4 || isLocked) return
         corners = newCorners
         linesLocked = false
+        lineConfidence = 0
+        lastCompleteQuad = null
         recomputeFromCorners(newCorners)
     }
 
@@ -146,37 +160,57 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         profileKeyboardSize = size
         smoothKeyShiftU = 0f
         smoothKeyScaleU = 1f
+        lineConfidence = 0
+        linesLocked = false
         estimatedTiltDeg = estimateCameraTiltDeg(corners)
     }
 
     @Synchronized
     fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
-            return ArucoUpdateResult(false, emptySet(), 0, linesLocked)
+            return ArucoUpdateResult(false, emptySet(), 0, linesLocked, estimatedTiltDeg)
         }
+        frameAspect = frameWidth.toFloat() / frameHeight
 
-        val detectedCorners = ArrayList<Mat>()
-        val ids = Mat()
+        val detections = mutableMapOf<Int, List<Point2f>>()
+        fun detect(image: Mat) {
+            val detectedCorners = ArrayList<Mat>()
+            val ids = Mat()
+            try {
+                detector.detectMarkers(image, detectedCorners, ids)
+                for (i in 0 until ids.rows()) {
+                    val id = ids.get(i, 0)[0].toInt()
+                    if (id !in 0..3 || id in detections) continue
+                    detections[id] = List(4) { index ->
+                        val xy = detectedCorners[i].get(0, index)
+                        Point2f((xy[0] / frameWidth).toFloat(), (xy[1] / frameHeight).toFloat())
+                    }
+                }
+            } finally {
+                ids.release()
+                detectedCorners.forEach { it.release() }
+            }
+        }
         try {
-            detector.detectMarkers(grayMat, detectedCorners, ids)
-        } catch (_: Throwable) {
-            ids.release()
-            detectedCorners.forEach { it.release() }
-            return ArucoUpdateResult(false, emptySet(), 0, linesLocked)
+            detect(grayMat)
+        } catch (_: Exception) {
+        }
+        if (detections.size < 4) {
+            val normalized = Mat()
+            try {
+                localContrast.apply(grayMat, normalized)
+                detect(normalized)
+            } catch (_: Exception) {
+            } finally {
+                normalized.release()
+            }
         }
 
         val nowMs = System.currentTimeMillis()
         val visibleIds = HashSet<Int>()
 
-        for (i in 0 until ids.rows()) {
-            val id = ids.get(i, 0)[0].toInt()
-            if (id !in 0..3) continue
-
-            val c = detectedCorners[i]
-            val tl = Point2f((c.get(0, 0)[0] / frameWidth).toFloat(), (c.get(0, 0)[1] / frameHeight).toFloat())
-            val tr = Point2f((c.get(0, 1)[0] / frameWidth).toFloat(), (c.get(0, 1)[1] / frameHeight).toFloat())
-            val br = Point2f((c.get(0, 2)[0] / frameWidth).toFloat(), (c.get(0, 2)[1] / frameHeight).toFloat())
-            val bl = Point2f((c.get(0, 3)[0] / frameWidth).toFloat(), (c.get(0, 3)[1] / frameHeight).toFloat())
+        for ((id, marker) in detections) {
+            val (tl, tr, br, bl) = marker
 
             val (innerCorner, rawDir) = when (id) {
                 0 -> Pair(tr, Point2f(tr.x - tl.x, tr.y - tl.y))
@@ -190,7 +224,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
             visibleIds.add(id)
             val prev = trackedMarkers[id]
-            trackedMarkers[id] = if (prev == null) {
+            trackedMarkers[id] = if (prev == null || nowMs - prev.lastSeenMs > MARKER_MEMORY_MS) {
                 TrackedMarker(innerCorner, unitDir, width, nowMs)
             } else {
                 val dist = hypot(innerCorner.x - prev.innerEdgeCorner.x, innerCorner.y - prev.innerEdgeCorner.y)
@@ -224,22 +258,16 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             }
         }
 
-        ids.release()
-        detectedCorners.forEach { it.release() }
-
-        if (isLocked || visibleIds.isEmpty()) {
-            val activeMemory = (0..3).count {
-                val m = trackedMarkers[it]
-                m != null && nowMs - m.lastSeenMs <= MARKER_MEMORY_MS
-            }
-            return ArucoUpdateResult(false, visibleIds, activeMemory, linesLocked)
+        if (isLocked || visibleIds.size < 3) {
+            if (!isLocked) updateLineConfidence(false)
+            return ArucoUpdateResult(false, visibleIds, visibleIds.size, linesLocked, estimatedTiltDeg)
         }
 
         val active = arrayOfNulls<TrackedMarker>(4)
         var validCount = 0
         for (i in 0..3) {
             val m = trackedMarkers[i]
-            if (m != null && (i in visibleIds || nowMs - m.lastSeenMs <= MARKER_MEMORY_MS)) {
+            if (m != null && i in visibleIds) {
                 active[i] = m
                 validCount++
             }
@@ -264,21 +292,29 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             )
         }
 
-        if (validCount == 3) {
-            val missing = (0..3).first { resolved[it] == null }
-            val adj1 = resolved[(missing + 1) % 4]!!
-            val opp = resolved[(missing + 2) % 4]!!
-            val adj2 = resolved[(missing + 3) % 4]!!
-            resolved[missing] = Point2f(
-                (adj1.x + adj2.x - opp.x).coerceIn(0.005f, 0.995f),
-                (adj1.y + adj2.y - opp.y).coerceIn(0.005f, 0.995f),
-            )
-            validCount = 4
+        val previousQuad = lastCompleteQuad?.takeIf { nowMs - lastCompleteMs <= MARKER_MEMORY_MS }
+        if (validCount == 4 && previousQuad != null) {
+            val shifts = resolved.mapIndexed { i, point ->
+                hypot(point!!.x - previousQuad[i].x, point.y - previousQuad[i].y)
+            }
+            val biggest = shifts.indices.maxByOrNull { shifts[it] }!!
+            if (shifts[biggest] > 0.04f && shifts.indices.all { it == biggest || shifts[it] < 0.016f }) {
+                resolved[biggest] = null
+                validCount = 3
+            }
+        }
+        if (validCount == 3 && previousQuad != null) {
+            val missing = resolved.indexOfFirst { it == null }
+            resolved[missing] = predictMissingCorner(previousQuad, resolved, missing)
         }
 
-        if (validCount == 4) {
+        if (resolved.all { it != null }) {
             val arucoOrdered = listOf(resolved[0]!!, resolved[1]!!, resolved[2]!!, resolved[3]!!)
             if (isValidConvexQuad(arucoOrdered)) {
+                if (validCount == 4) {
+                    lastCompleteQuad = arucoOrdered
+                    lastCompleteMs = nowMs
+                }
                 // Check orientation flip first using ArUco points
                 val wantFlipX = (arucoOrdered[0].x + arucoOrdered[3].x) > (arucoOrdered[1].x + arucoOrdered[2].x)
                 val wantFlipY = (arucoOrdered[0].y + arucoOrdered[1].y) > (arucoOrdered[2].y + arucoOrdered[3].y)
@@ -299,12 +335,13 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                         pendingFlipFrames = 1
                     }
                     // Update baseline corners while flip is pending
+                    updateLineConfidence(false)
                     corners = arucoOrdered
                     recomputeFromCorners(arucoOrdered)
                     return ArucoUpdateResult(
                         updated = true,
                         visibleMarkerIds = visibleIds,
-                        trackedCount = 4,
+                        trackedCount = validCount,
                         linesLocked = false,
                         estimatedTiltDeg = estimatedTiltDeg,
                         requestFlipX = reqX,
@@ -318,14 +355,49 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
                 // Step 2: Refine quad by measuring the ACTUAL printed 4 border lines + black-key column lines!
                 val (finalQuad, measuredLinesOk) = refineWithPrintedLines(grayMat, frameWidth, frameHeight, arucoOrdered)
-                linesLocked = measuredLinesOk
-                corners = finalQuad
-                recomputeFromCorners(finalQuad)
-                return ArucoUpdateResult(true, visibleIds, 4, measuredLinesOk, estimatedTiltDeg, false, false)
+                updateLineConfidence(measuredLinesOk)
+                val maxMovement = corners.indices.maxOf { hypot(corners[it].x - finalQuad[it].x, corners[it].y - finalQuad[it].y) }
+                if (!(linesLocked && !measuredLinesOk && maxMovement < 0.035f)) {
+                    val blend = if (maxMovement < 0.04f) 0.35f else 1f
+                    corners = List(4) { i ->
+                        Point2f(
+                            corners[i].x + (finalQuad[i].x - corners[i].x) * blend,
+                            corners[i].y + (finalQuad[i].y - corners[i].y) * blend,
+                        )
+                    }
+                    recomputeFromCorners(corners)
+                }
+                return ArucoUpdateResult(true, visibleIds, validCount, linesLocked, estimatedTiltDeg)
             }
         }
 
+        updateLineConfidence(false)
         return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
+    }
+
+    private fun predictMissingCorner(previous: List<Point2f>, current: Array<Point2f?>, missing: Int): Point2f? {
+        val indices = current.indices.filter { it != missing }
+        val (i, j, k) = indices
+        val a = previous[i]
+        val b = previous[j]
+        val c = previous[k]
+        val target = previous[missing]
+        val determinant = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+        if (abs(determinant) < 1e-5f) return null
+        val s = ((target.x - a.x) * (c.y - a.y) - (target.y - a.y) * (c.x - a.x)) / determinant
+        val t = ((b.x - a.x) * (target.y - a.y) - (b.y - a.y) * (target.x - a.x)) / determinant
+        val p = current[i]!!
+        val q = current[j]!!
+        val r = current[k]!!
+        val x = p.x + s * (q.x - p.x) + t * (r.x - p.x)
+        val y = p.y + s * (q.y - p.y) + t * (r.y - p.y)
+        return if (x in 0f..1f && y in 0f..1f && hypot(x - target.x, y - target.y) < 0.09f) Point2f(x, y) else null
+    }
+
+    private fun updateLineConfidence(matched: Boolean) {
+        lineConfidence = (lineConfidence + if (matched) 2 else -1).coerceIn(0, 8)
+        if (lineConfidence >= 6) linesLocked = true
+        if (lineConfidence <= 2) linesLocked = false
     }
 
     // ── PRINTED LINE MEASUREMENT (4 Border Lines + Black-Key Columns) ──
@@ -342,7 +414,9 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         grayMat.get(0, 0, grayBytes)
 
         val pxQuad = arucoQuad.map { Point2f(it.x * w, it.y * h) }
-        val searchHoriz = (min(w, h) * 0.022f).roundToInt().coerceIn(7, 18)
+        val projectedDepth = min(hypot(pxQuad[3].x - pxQuad[0].x, pxQuad[3].y - pxQuad[0].y),
+            hypot(pxQuad[2].x - pxQuad[1].x, pxQuad[2].y - pxQuad[1].y))
+        val searchHoriz = min(min(w, h) * 0.022f, projectedDepth * 0.28f).roundToInt().coerceIn(2, 18)
         val searchVert = (min(w, h) * 0.026f).roundToInt().coerceIn(8, 22)
 
         // Measure the 4 printed outer keyboard border lines directly from pixel gradients
@@ -364,6 +438,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
         var refinedQuad = arucoQuad
         var borderOk = false
+        var keyVerified = false
         if (linesFound >= 2 && tLine != null && bLine != null && lLine != null && rLine != null) {
             val c0 = intersectLines(tLine, lLine)
             val c1 = intersectLines(tLine, rLine)
@@ -410,12 +485,12 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                     refinedQuad = adjusted.filterNotNull().map {
                         Point2f(it.x.coerceIn(0.005f, 0.995f), it.y.coerceIn(0.005f, 0.995f))
                     }
-                    borderOk = true
+                    keyVerified = true
                 }
             }
         }
 
-        return Pair(refinedQuad, borderOk)
+        return if (keyVerified) Pair(refinedQuad, borderOk) else Pair(arucoQuad, false)
     }
 
     /**
@@ -658,17 +733,23 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     }
 
     private fun isValidConvexQuad(q: List<Point2f>): Boolean {
-        if (q.size != 4) return false
+        if (q.size != 4 || q.any { !it.x.isFinite() || !it.y.isFinite() }) return false
+        val edges = List(4) { i -> hypot(q[i].x - q[(i + 1) % 4].x, q[i].y - q[(i + 1) % 4].y) }
+        val span = edges.maxOrNull()!!
+        if (span < 0.02f || edges.minOrNull()!! < span * 0.02f) return false
+        if (min(edges[0], edges[2]) < max(edges[0], edges[2]) * 0.16f) return false
         var sign = 0f
+        var signedArea2 = 0f
         for (i in 0..3) {
             val a = q[i]
             val b = q[(i + 1) % 4]
             val c = q[(i + 2) % 4]
             val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-            if (abs(cross) < 1e-5f) return false
+            if (abs(cross) < span * span * 1e-4f) return false
+            signedArea2 += a.x * b.y - b.x * a.y
             if (sign == 0f) sign = cross else if (sign * cross < 0f) return false
         }
-        return true
+        return abs(signedArea2) >= span * span * 0.02f
     }
 
     private fun computeHomographyArrays(quad: List<Point2f>): Pair<DoubleArray, DoubleArray>? {
@@ -709,28 +790,24 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     private fun recomputeFromCorners(quad: List<Point2f>) {
         val pair = computeHomographyArrays(quad) ?: return
-        hUnitToScreen = pair.first
-        hScreenToUnit = pair.second
+        transform = pair
         estimatedTiltDeg = estimateCameraTiltDeg(quad)
     }
 
     /**
-     * Estimates camera viewing elevation angle (25° = low oblique angle, 90° = straight overhead)
+     * Estimates camera viewing elevation angle (90° = straight overhead)
      * from perspective trapezoid foreshortening of the printed keyboard rectangle.
      */
     private fun estimateCameraTiltDeg(q: List<Point2f>): Float {
         if (q.size != 4) return 75f
-        val topW = hypot(q[1].x - q[0].x, q[1].y - q[0].y).coerceAtLeast(1e-3f)
-        val botW = hypot(q[2].x - q[3].x, q[2].y - q[3].y).coerceAtLeast(1e-3f)
-        val avgH = (hypot(q[3].x - q[0].x, q[3].y - q[0].y) + hypot(q[2].x - q[1].x, q[2].y - q[1].y)) * 0.5f
-        val avgW = (topW + botW) * 0.5f
-        // Taper ratio < 1.0 indicates tilted perspective (further edge looks narrower)
-        val taper = min(topW, botW) / max(topW, botW)
+        val widthX = (q[1].x - q[0].x + q[2].x - q[3].x) * 0.5f * frameAspect
+        val widthY = (q[1].y - q[0].y + q[2].y - q[3].y) * 0.5f
+        val depthX = (q[3].x + q[2].x - q[0].x - q[1].x) * 0.5f * frameAspect
+        val depthY = (q[3].y + q[2].y - q[0].y - q[1].y) * 0.5f
+        val width = hypot(widthX, widthY).coerceAtLeast(1e-3f)
+        val height = abs(widthX * depthY - widthY * depthX) / width
         val expectedAspect = if (profileKeyboardSize == 88) 0.28f * 36f / 52f else 0.28f
-        val aspectTilt = (avgH / avgW.coerceAtLeast(1e-3f) / expectedAspect).coerceIn(0.35f, 1.0f)
-        val taperTilt = ((taper - 0.58f) / 0.40f).coerceIn(0f, 1f)
-        val combined = (taperTilt * 0.65f + aspectTilt * 0.35f).coerceIn(0f, 1f)
-        return 25f + combined * 65f // 25° (low oblique) .. 90° (straight top-down)
+        return Math.toDegrees(asin((height / width / expectedAspect).coerceIn(0f, 1f)).toDouble()).toFloat()
     }
 
     private fun projectWithH(m: DoubleArray, x: Float, y: Float): Point2f? {
@@ -744,15 +821,31 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         return Point2f(px.toFloat(), py.toFloat())
     }
 
-    /** Lock-free, thread-safe projection from normalized camera coords (0..1) into keyboard space (u, v in 0..1). */
-    fun screenToKeyboard(xNorm: Float, yNorm: Float): Point2f? {
-        val inv = hScreenToUnit ?: return null
-        return projectWithH(inv, xNorm, yNorm)
-    }
-
-    /** Lock-free, thread-safe projection from keyboard space (u, v in 0..1) into normalized camera coords (0..1). */
-    fun keyboardToScreen(u: Float, v: Float): Point2f? {
-        val fwd = hUnitToScreen ?: return null
-        return projectWithH(fwd, u, v)
+    fun projectFingertip(x: Float, y: Float, distalLength: Float): FingertipProjection? {
+        val (forward, inverse) = transform ?: return null
+        val raw = projectWithH(inverse, x, y) ?: return null
+        val u = raw.x.coerceIn(0f, 1f)
+        val v = raw.y.coerceIn(0f, 1f)
+        val center = projectWithH(forward, u, v) ?: return null
+        val toward = projectWithH(forward, u, v + 0.01f) ?: return null
+        val across = projectWithH(forward, u + 0.01f, v) ?: return null
+        val front = projectWithH(forward, u, 1f) ?: return null
+        val frontInside = projectWithH(forward, u, 0.99f) ?: return null
+        val back = projectWithH(forward, u, 0f) ?: return null
+        val backInside = projectWithH(forward, u, 0.01f) ?: return null
+        val dx = toward.x - center.x
+        val dy = toward.y - center.y
+        val along = hypot(dx, dy)
+        val frontScale = hypot(front.x - frontInside.x, front.y - frontInside.y)
+        val backScale = hypot(back.x - backInside.x, back.y - backInside.y)
+        val nearScale = max(frontScale, backScale)
+        val verticalScale = (along / nearScale.coerceAtLeast(1e-8f)).coerceIn(0.35f, 1f)
+        val shallow = ((65f - estimatedTiltDeg) / 40f).coerceIn(0f, 1f)
+        val side = hypot(across.x - center.x, across.y - center.y)
+        val inset = minOf(0.012f, distalLength * 0.20f * shallow, along * 6f, side * 3f)
+        val direction = if (backScale > frontScale * 1.02f) -1f else 1f
+        val delta = direction * inset / along.coerceAtLeast(1e-8f)
+        val contact = projectWithH(inverse, x + dx * delta, y + dy * delta) ?: return null
+        return FingertipProjection(contact.x, contact.y, verticalScale, direction)
     }
 }

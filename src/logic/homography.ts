@@ -131,18 +131,57 @@ export function applyHomography(H: Matrix3x3, p: Point2D): Point2D {
  * Verifies that a 4-corner quad is convex with positive area (non-self-intersecting).
  */
 export function isValidConvexQuad(corners: QuadCorners): boolean {
+  if (corners.some(({ x, y }) => !Number.isFinite(x) || !Number.isFinite(y))) return false;
+  const edges = corners.map((p, i) => Math.hypot(p.x - corners[(i + 1) % 4].x, p.y - corners[(i + 1) % 4].y));
+  const span = Math.max(...edges);
+  if (span < 0.02 || Math.min(...edges) < 0.02 * span) return false;
+  if (Math.min(edges[0], edges[2]) < Math.max(edges[0], edges[2]) * 0.16) return false;
   let sign = 0;
+  let signedArea2 = 0;
   for (let i = 0; i < 4; i++) {
     const p0 = corners[i];
     const p1 = corners[(i + 1) % 4];
     const p2 = corners[(i + 2) % 4];
     const cross = (p1.x - p0.x) * (p2.y - p1.y) - (p1.y - p0.y) * (p2.x - p1.x);
-    if (Math.abs(cross) < 1e-3) return false;
+    if (Math.abs(cross) < span * span * 1e-4) return false;
+    signedArea2 += p0.x * p1.y - p0.y * p1.x;
     const currentSign = cross > 0 ? 1 : -1;
     if (sign === 0) sign = currentSign;
     else if (sign !== currentSign) return false;
   }
-  return true;
+  return Math.abs(signedArea2) >= span * span * 0.02;
+}
+
+export function projectFingertipToKeyboard(
+  unitToScreen: Matrix3x3,
+  screenToUnit: Matrix3x3,
+  tip: Point2D,
+  distalLength: number,
+  tiltDeg: number,
+): { u: number; v: number; verticalScale: number } {
+  const raw = applyHomography(screenToUnit, tip);
+  const u = Math.max(0, Math.min(1, raw.x));
+  const v = Math.max(0, Math.min(1, raw.y));
+  const center = applyHomography(unitToScreen, { x: u, y: v });
+  const across = applyHomography(unitToScreen, { x: u + 0.01, y: v });
+  const toward = applyHomography(unitToScreen, { x: u, y: v + 0.01 });
+  const front = applyHomography(unitToScreen, { x: u, y: 1 });
+  const frontInside = applyHomography(unitToScreen, { x: u, y: 0.99 });
+  const back = applyHomography(unitToScreen, { x: u, y: 0 });
+  const backInside = applyHomography(unitToScreen, { x: u, y: 0.01 });
+  const dx = toward.x - center.x;
+  const dy = toward.y - center.y;
+  const along = Math.hypot(dx, dy);
+  const frontScale = Math.hypot(front.x - frontInside.x, front.y - frontInside.y);
+  const backScale = Math.hypot(back.x - backInside.x, back.y - backInside.y);
+  const verticalScale = Math.max(0.35, Math.min(1, along / Math.max(frontScale, backScale, 1e-8)));
+  const shallow = Math.max(0, Math.min(1, (65 - tiltDeg) / 40));
+  const inset = Math.min(0.012, Math.max(0, distalLength) * 0.20 * shallow);
+  const side = Math.hypot(across.x - center.x, across.y - center.y);
+  const direction = backScale > frontScale * 1.02 ? -1 : 1;
+  const delta = direction * Math.min(inset, along * 6, side * 3) / Math.max(along, 1e-8);
+  const contact = applyHomography(screenToUnit, { x: tip.x + dx * delta, y: tip.y + dy * delta });
+  return { u: contact.x, v: contact.y, verticalScale };
 }
 
 /**

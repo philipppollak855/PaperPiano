@@ -54,6 +54,7 @@ import org.opencv.imgproc.Imgproc
 import android.util.Base64
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import kotlin.math.hypot
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -255,11 +256,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val mappedSamples = enrichedTips.mapNotNull { tip ->
-                    val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
+                    val kbPt = arucoHomography.projectFingertip(
+                        tip.xNorm, tip.yNorm, hypot(tip.xNorm - tip.dipXNorm, tip.yNorm - tip.dipYNorm),
+                    ) ?: return@mapNotNull null
                     FingerKeyboardSample(
                         fingerId = tip.fingerId,
-                        u = kbPt.x,
-                        v = kbPt.y,
+                        u = kbPt.u,
+                        v = kbPt.v,
                         z = -tip.zDepth,
                         knuckleDip = tip.knuckleDip,
                         isolatedDip = tip.isolatedDip,
@@ -267,6 +270,8 @@ class MainActivity : ComponentActivity() {
                         isolatedBendDeg = tip.isolatedBendDeg,
                         shadowContact = tip.shadowContact,
                         timestampMs = tip.timestampMs,
+                        verticalScale = kbPt.verticalScale,
+                        nearEdgeDirection = kbPt.nearEdgeDirection,
                     )
                 }
 

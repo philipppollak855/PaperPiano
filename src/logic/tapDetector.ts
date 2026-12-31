@@ -1,4 +1,4 @@
-import { hitTestKeyboard, type KeyboardSize } from './keyboardGeometry';
+import { BLACK_KEY_HEIGHT, getKeyboardSpec, hitTestKeyboard, type KeyboardSize } from './keyboardGeometry';
 
 export interface FingertipSample {
   /** Stable fingertip identifier (0..9: 2 hands x landmarks 4, 8, 12, 16, 20) */
@@ -9,6 +9,8 @@ export interface FingertipSample {
   v: number;
   /** Height above paper plane: 0 = touching paper, >0 = raised above key */
   z: number;
+  /** Vertical image scale at this key relative to the near edge (optical samples only). */
+  verticalScale?: number;
   /** Timestamp in ms */
   timestampMs: number;
 }
@@ -113,7 +115,6 @@ export class HybridTapDetector {
 
     // Higher sensitivity lowers the required tap height threshold and deceleration impulse.
     const touchZThreshold = 0.08 + this.config.sensitivity * 0.14;
-    const liftZThreshold = touchZThreshold + 0.06;
     const minDownwardImpulse = Math.max(0.05, 0.36 - this.config.sensitivity * 0.28);
     const micPeakThreshold = Math.max(0.12, 0.55 - this.config.sensitivity * 0.35);
     const hasAcousticTap = this.config.micTriggerEnabled && acousticPeak >= micPeakThreshold;
@@ -122,6 +123,9 @@ export class HybridTapDetector {
       seenIds.add(sample.id);
       const prev = this.fingerStates.get(sample.id);
       const key = hitTestKeyboard(sample.u, sample.v, this.config.keyboardSize);
+      const compression = 1 - Math.max(0.35, Math.min(1, sample.verticalScale ?? 1));
+      const liftZThreshold = touchZThreshold + 0.06 + 0.04 * compression;
+      const requiredImpulse = minDownwardImpulse * (1 - 0.28 * compression);
 
       if (!prev) {
         this.fingerStates.set(sample.id, {
@@ -144,7 +148,10 @@ export class HybridTapDetector {
       const isLifted = sample.z >= liftZThreshold;
 
       if (prev.activeMidi !== null) {
-        const leftKey = !key || key.midi !== prev.activeMidi;
+        const heldKey = compression > 0 && getKeyboardSpec(this.config.keyboardSize).keys.find((k) => k.midi === prev.activeMidi);
+        const onInnerEdge = heldKey && sample.u >= heldKey.u0 && sample.u <= heldKey.u1 &&
+          Math.abs(sample.v - BLACK_KEY_HEIGHT) <= 0.06 * compression;
+        const leftKey = (!key || key.midi !== prev.activeMidi) && !onInnerEdge;
         if (isLifted || leftKey) {
           this.releaseFingerFromMidi(sample.id, prev.activeMidi, events);
           prev.activeMidi = null;
@@ -154,8 +161,8 @@ export class HybridTapDetector {
       if (prev.activeMidi === null && key && isOnPaper) {
         const elapsedSinceTrigger = sample.timestampMs - prev.lastTriggerMs;
         const visualStrike =
-          (prev.lastZ > touchZThreshold && velZ >= minDownwardImpulse) ||
-          decelerationImpulse >= minDownwardImpulse;
+          (prev.lastZ > touchZThreshold && velZ >= requiredImpulse) ||
+          decelerationImpulse >= requiredImpulse;
         const micStrike = hasAcousticTap && sample.z <= touchZThreshold + 0.04;
 
         if ((visualStrike || micStrike) && elapsedSinceTrigger >= this.config.debounceMs) {

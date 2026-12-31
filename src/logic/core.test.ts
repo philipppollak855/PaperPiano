@@ -23,6 +23,7 @@ import {
   computeUnitToQuadHomography,
   invertHomography,
   applyHomography,
+  projectFingertipToKeyboard,
   isValidConvexQuad,
   DEFAULT_NORMALIZED_QUAD,
   type QuadCorners,
@@ -408,6 +409,47 @@ test('3x3 projective homography maps unit square to tilted quad and round-trips 
     assert.ok(Math.abs(recovered.x - pt.x) < 1e-5, `u mismatch: ${recovered.x} vs ${pt.x}`);
     assert.ok(Math.abs(recovered.y - pt.y) < 1e-5, `v mismatch: ${recovered.y} vs ${pt.y}`);
   }
+});
+
+test('shallow keyboard trapezoid projects far contacts with lower vertical scale', () => {
+  const quad: QuadCorners = [
+    { x: 0.30, y: 0.48 }, { x: 0.76, y: 0.48 },
+    { x: 0.92, y: 0.54 }, { x: 0.08, y: 0.54 },
+  ];
+  assert.equal(isValidConvexQuad(quad), true);
+  assert.equal(isValidConvexQuad([quad[0], quad[2], quad[1], quad[3]]), false);
+  assert.equal(isValidConvexQuad(quad.map(p => ({ x: p.x, y: 0.5 + p.y / 100 })) as unknown as QuadCorners), false);
+  assert.equal(isValidConvexQuad([{ x: NaN, y: 0.48 }, quad[1], quad[2], quad[3]]), false);
+
+  const H = computeUnitToQuadHomography(quad);
+  assert.ok(H);
+  const inverse = invertHomography(H);
+  assert.ok(inverse);
+  const farTip = applyHomography(H, { x: 0.4, y: 0.15 });
+  const nearTip = applyHomography(H, { x: 0.4, y: 0.9 });
+  const far = projectFingertipToKeyboard(H, inverse, farTip, 0.04, 30);
+  const near = projectFingertipToKeyboard(H, inverse, nearTip, 0.04, 30);
+  const overhead = projectFingertipToKeyboard(H, inverse, farTip, 0.04, 90);
+  assert.ok(far.verticalScale < near.verticalScale);
+  assert.ok(far.v > overhead.v && far.v <= 0.22);
+  assert.ok(Math.abs(far.u - 0.4) < 1e-8);
+  assert.ok(Math.abs(overhead.v - 0.15) < 1e-8);
+});
+
+test('compressed black-key taps need less impulse and hold through small depth jitter', () => {
+  const black = BLACK_KEYS_88[12];
+  const u = (black.u0 + black.u1) / 2;
+  const sample = { id: 1, u, v: black.v1 - 0.01, z: 0.153, timestampMs: 100 };
+  const touch = { ...sample, z: 0.149, timestampMs: 120 };
+  const detector = new HybridTapDetector({ keyboardSize: 88, sensitivity: 0.5 });
+  assert.deepEqual(detector.processFrame([sample]), []);
+  assert.deepEqual(detector.processFrame([touch]), []);
+  detector.reset();
+  assert.deepEqual(detector.processFrame([{ ...sample, verticalScale: 0.35 }]), []);
+  assert.equal(detector.processFrame([{ ...touch, verticalScale: 0.35 }])[0]?.midi, black.midi);
+  assert.deepEqual(detector.processFrame([{ ...touch, z: 0.22, v: black.v1 + 0.01, timestampMs: 140, verticalScale: 0.35 }]), []);
+  assert.equal(detector.processFrame([{ ...touch, z: 0.30, timestampMs: 160, verticalScale: 0.35 }])[0]?.type, 'noteOff');
+  assert.deepEqual(detector.processFrame([]), []);
 });
 
 test('HybridTapDetector triggers on downward impulse, enforces 40ms debounce, and respects sustain', () => {
