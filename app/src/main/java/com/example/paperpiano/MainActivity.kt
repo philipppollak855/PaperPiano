@@ -54,6 +54,7 @@ import org.opencv.imgproc.Imgproc
 import android.util.Base64
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import kotlin.math.hypot
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -144,13 +145,6 @@ class MainActivity : ComponentActivity() {
     private var frameCounter = 0
     private var lastFpsWindowMs = System.currentTimeMillis()
     private var previewView: PreviewView? = null
-
-    private val defaultQuadCorners = listOf(
-        Point2f(0.085f, 0.25f), // Top-Left
-        Point2f(0.915f, 0.25f), // Top-Right
-        Point2f(0.955f, 0.78f), // Bottom-Right
-        Point2f(0.045f, 0.78f), // Bottom-Left
-    )
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
@@ -255,11 +249,13 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val mappedSamples = enrichedTips.mapNotNull { tip ->
-                    val kbPt = arucoHomography.screenToKeyboard(tip.xNorm, tip.yNorm) ?: return@mapNotNull null
+                    val kbPt = arucoHomography.projectFingertip(
+                        tip.xNorm, tip.yNorm, hypot(tip.xNorm - tip.dipXNorm, tip.yNorm - tip.dipYNorm),
+                    ) ?: return@mapNotNull null
                     FingerKeyboardSample(
                         fingerId = tip.fingerId,
-                        u = kbPt.x,
-                        v = kbPt.y,
+                        u = kbPt.u,
+                        v = kbPt.v,
                         z = -tip.zDepth,
                         knuckleDip = tip.knuckleDip,
                         isolatedDip = tip.isolatedDip,
@@ -267,6 +263,8 @@ class MainActivity : ComponentActivity() {
                         isolatedBendDeg = tip.isolatedBendDeg,
                         shadowContact = tip.shadowContact,
                         timestampMs = tip.timestampMs,
+                        verticalScale = kbPt.verticalScale,
+                        nearEdgeDirection = kbPt.nearEdgeDirection,
                     )
                 }
 
@@ -525,7 +523,7 @@ class MainActivity : ComponentActivity() {
                 onResetCalibration = {
                     isLocked = false
                     arucoHomography.isLocked = false
-                    arucoHomography.resetMemory()
+                    arucoHomography.resetCalibration()
                     autoArucoEnabled = true
                     visibleMarkerIds = emptySet()
                     linesLocked = false
@@ -533,7 +531,6 @@ class MainActivity : ComponentActivity() {
                     hasReferenceBoard = false
                     keyboardMapper.clearPaperCalibration()
                     paperCalibrated = false
-                    arucoHomography.updateManualCorners(defaultQuadCorners)
                     quadCorners = arucoHomography.corners
                     cameraPipeline.setFocusAndExposureLock(false)
                     clearSavedCorners()
@@ -1187,7 +1184,7 @@ class MainActivity : ComponentActivity() {
                     "resetCalib" -> {
                         isLocked = false
                         arucoHomography.isLocked = false
-                        arucoHomography.resetMemory()
+                        arucoHomography.resetCalibration()
                         autoArucoEnabled = true
                         visibleMarkerIds = emptySet()
                         linesLocked = false
@@ -1195,7 +1192,6 @@ class MainActivity : ComponentActivity() {
                         hasReferenceBoard = false
                         keyboardMapper.clearPaperCalibration()
                         paperCalibrated = false
-                        arucoHomography.updateManualCorners(defaultQuadCorners)
                         quadCorners = arucoHomography.corners
                         cameraPipeline.setFocusAndExposureLock(false)
                         clearSavedCorners()

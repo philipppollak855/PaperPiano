@@ -153,7 +153,7 @@ export const ANDROID_PROJECT_FILES: readonly AndroidProjectFile[] = [
     path: 'app/src/main/java/com/example/paperpiano/vision/ArucoHomography.kt',
     module: 'Modul B · Kalibrierung',
     language: 'kotlin',
-    summary: 'OpenCV ArucoDetector (IDs 0–3), 3x3-Homography, 4-Ecken-Fallback und Position-sperren-Lock.',
+    summary: 'OpenCV ArUco (IDs 0–3) mit Kontrastkorrektur, Vorhersage einer verdeckten Ecke und ruhiger Klaviaturkalibrierung.',
     content: arucoHomographyKt,
   },
   {

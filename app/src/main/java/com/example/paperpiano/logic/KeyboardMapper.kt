@@ -25,6 +25,8 @@ data class FingerKeyboardSample(
     val isolatedBendDeg: Float = 0f,
     val shadowContact: Float = 0f, // 0..1 combined reference-diff + directional shadow-gap score
     val timestampMs: Long,
+    val verticalScale: Float = 1f,
+    val nearEdgeDirection: Float = 1f,
 )
 
 sealed interface NoteEvent {
@@ -259,17 +261,18 @@ class KeyboardMapper(
         return whiteKeys[idx]
     }
 
-    private fun isStillInsideHeldKey(midi: Int, u: Float, v: Float): Boolean {
+    private fun isStillInsideHeldKey(midi: Int, u: Float, v: Float, compression: Float): Boolean {
         val k = keyByMidi[midi] ?: return false
         val edgeHysteresis = KEY_EDGE_HYSTERESIS_U * 36f / whiteKeys.size
+        val vHysteresis = KEY_EDGE_HYSTERESIS_V * (1f + compression * 0.65f)
         if (u < -0.02f || u > 1.02f || v < -0.04f || v > 1.06f) return false
         if (k.isBlack) {
             return u in (k.u0 - edgeHysteresis)..(k.u1 + edgeHysteresis) &&
-                v <= (k.v1 + KEY_EDGE_HYSTERESIS_V)
+                v <= (k.v1 + vHysteresis)
         }
         val insideWhite = u in (k.u0 - edgeHysteresis)..(k.u1 + edgeHysteresis)
         if (!insideWhite) return false
-        if (v < blackHeight - KEY_EDGE_HYSTERESIS_V) {
+        if (v < blackHeight - vHysteresis) {
             for (bk in blackKeys) {
                 val innerInset = (bk.u1 - bk.u0) * 0.22f
                 if (u in (bk.u0 + innerInset)..(bk.u1 - innerInset)) {
@@ -296,10 +299,7 @@ class KeyboardMapper(
         // Low-angle boost: 0.0 when straight overhead (85-90°), up to 1.0 when tilted low (25-45°)
         val lowAngleFactor = ((72f - cameraTiltDeg) / 42f).coerceIn(0f, 1f)
 
-        val isoDeltaRef = 0.16f - s * 0.085f
         val bendDeltaRef = 11.5f - s * 5.2f              // Degrees of PIP/DIP joint articulation
-        val minDownVel = 0.95f - s * 0.50f
-        val minHardStopDecel = 1.25f - s * 0.65f
         val shadowTouchRef = 0.44f - s * 0.18f
         val micThreshold = 0.36f - s * 0.18f
         val hasMicTap = micTriggerEnabled && acousticTapStrength >= micThreshold
@@ -318,6 +318,10 @@ class KeyboardMapper(
         val micAssistCandidates = ArrayList<StrikeCandidate>()
 
         for (sample in samples) {
+            val compression = (1f - sample.verticalScale.coerceIn(0.35f, 1f)) * lowAngleFactor
+            val isoDeltaRef = (0.16f - s * 0.085f) * (1f - 0.18f * compression)
+            val minDownVel = (0.95f - s * 0.50f) * (1f - 0.28f * compression)
+            val minHardStopDecel = (1.25f - s * 0.65f) * (1f - 0.24f * compression)
             seen.add(sample.fingerId)
             val prev = states[sample.fingerId]
 
@@ -400,8 +404,8 @@ class KeyboardMapper(
                 prev.frictionPinFrames = 0
             }
 
-            // In low-angle camera setups (25..65°), downward key press causes crisp +V motion on screen
-            val lowAngleDropVel = if (lowAngleFactor > 0.1f) max(0f, vVel * 1.8f) * lowAngleFactor else 0f
+            val lowAngleDropVel =
+                (vVel * sample.nearEdgeDirection * sample.verticalScale * 1.8f).coerceIn(-2f, 2f) * lowAngleFactor
             val activeDownVel = isoVel * 0.68f + rawVel * 0.22f + lowAngleDropVel * 0.45f
             val activeDecel = (prev.lastIsoVel - isoVel) * 0.72f + (prev.lastRawVel - rawVel) * 0.28f
 
@@ -497,11 +501,11 @@ class KeyboardMapper(
             val prevMidi = prev.activeMidi
             if (prevMidi != null) {
                 val heldMs = sample.timestampMs - prev.holdStartMs
-                val stayedOnKey = isStillInsideHeldKey(prevMidi, nextU, nextV)
+                val stayedOnKey = isStillInsideHeldKey(prevMidi, nextU, nextV, compression)
 
                 val releaseScoreThreshold = max(0.46f, min(0.68f, prev.pressScoreAnchor * 0.58f))
                 val clearlyLifted = totalPressScore < releaseScoreThreshold
-                val fastLiftOff = activeDownVel < -minDownVel * 1.10f
+                val fastLiftOff = activeDownVel < -(0.95f - s * 0.50f) * (1.10f + 0.16f * compression)
 
                 if (!stayedOnKey) {
                     releaseFinger(sample.fingerId, prevMidi, events)

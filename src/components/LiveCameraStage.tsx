@@ -459,6 +459,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
   };
 
   const resolveKeyFromPointer = (normPt: Point2D): number | null => {
+    if (!isValidConvexQuad(quadCorners)) return null;
     const H = computeUnitToQuadHomography(quadCorners);
     if (!H) return null;
     const Hinv = invertHomography(H);

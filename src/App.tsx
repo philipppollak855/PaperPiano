@@ -22,6 +22,7 @@ import {
 } from './audio/WebSoundFontEngine';
 import {
   DEFAULT_NORMALIZED_QUAD,
+  isValidConvexQuad,
   type QuadCorners,
 } from './logic/homography';
 import {
@@ -160,7 +161,9 @@ export default function App() {
       const saved = localStorage.getItem('paperpiano_quad_v1');
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length === 4) {
+        if (Array.isArray(parsed) && parsed.length === 4 &&
+            parsed.every((point) => point && typeof point.x === 'number' && typeof point.y === 'number') &&
+            isValidConvexQuad(parsed as unknown as QuadCorners)) {
           return [parsed[0], parsed[1], parsed[2], parsed[3]] as QuadCorners;
         }
       }
