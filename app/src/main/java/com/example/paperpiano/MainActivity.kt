@@ -146,13 +146,6 @@ class MainActivity : ComponentActivity() {
     private var lastFpsWindowMs = System.currentTimeMillis()
     private var previewView: PreviewView? = null
 
-    private val defaultQuadCorners = listOf(
-        Point2f(0.085f, 0.25f), // Top-Left
-        Point2f(0.915f, 0.25f), // Top-Right
-        Point2f(0.955f, 0.78f), // Bottom-Right
-        Point2f(0.045f, 0.78f), // Bottom-Left
-    )
-
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) = Unit
         override fun onDisplayRemoved(displayId: Int) = Unit
@@ -530,7 +523,7 @@ class MainActivity : ComponentActivity() {
                 onResetCalibration = {
                     isLocked = false
                     arucoHomography.isLocked = false
-                    arucoHomography.resetMemory()
+                    arucoHomography.resetCalibration()
                     autoArucoEnabled = true
                     visibleMarkerIds = emptySet()
                     linesLocked = false
@@ -538,7 +531,6 @@ class MainActivity : ComponentActivity() {
                     hasReferenceBoard = false
                     keyboardMapper.clearPaperCalibration()
                     paperCalibrated = false
-                    arucoHomography.updateManualCorners(defaultQuadCorners)
                     quadCorners = arucoHomography.corners
                     cameraPipeline.setFocusAndExposureLock(false)
                     clearSavedCorners()
@@ -1192,7 +1184,7 @@ class MainActivity : ComponentActivity() {
                     "resetCalib" -> {
                         isLocked = false
                         arucoHomography.isLocked = false
-                        arucoHomography.resetMemory()
+                        arucoHomography.resetCalibration()
                         autoArucoEnabled = true
                         visibleMarkerIds = emptySet()
                         linesLocked = false
@@ -1200,7 +1192,6 @@ class MainActivity : ComponentActivity() {
                         hasReferenceBoard = false
                         keyboardMapper.clearPaperCalibration()
                         paperCalibrated = false
-                        arucoHomography.updateManualCorners(defaultQuadCorners)
                         quadCorners = arucoHomography.corners
                         cameraPipeline.setFocusAndExposureLock(false)
                         clearSavedCorners()

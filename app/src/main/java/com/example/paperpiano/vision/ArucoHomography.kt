@@ -12,7 +12,6 @@ import org.opencv.objdetect.ArucoDetector
 import org.opencv.objdetect.DetectorParameters
 import org.opencv.objdetect.Objdetect
 import kotlin.math.abs
-import kotlin.math.asin
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -50,14 +49,14 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     @Volatile
     var isLocked: Boolean = false
+        @Synchronized set(value) {
+            if (field != value) clearPendingCandidate()
+            if (value) hasCalibratedQuad = true
+            field = value
+        }
 
     @Volatile
-    var corners: List<Point2f> = listOf(
-        Point2f(0.085f, 0.25f), // ID 0: Top-Left
-        Point2f(0.915f, 0.25f), // ID 1: Top-Right
-        Point2f(0.955f, 0.78f), // ID 2: Bottom-Right
-        Point2f(0.045f, 0.78f), // ID 3: Bottom-Left
-    )
+    var corners: List<Point2f> = DEFAULT_CORNERS
         private set
 
     @Volatile
@@ -72,22 +71,19 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     @Volatile
     private var transform: Pair<DoubleArray, DoubleArray>? = null
 
-    private data class TrackedMarker(
+    private data class FrameMarker(
         val innerEdgeCorner: Point2f,
         val localInwardDir: Point2f,
         val localWidth: Float,
-        val lastSeenMs: Long,
     )
 
-    private val trackedMarkers = arrayOfNulls<TrackedMarker>(4)
-    private var lastCompleteQuad: List<Point2f>? = null
-    private var lastCompleteMs = 0L
+    private var hasCalibratedQuad = false
+    private var pendingQuad: List<Point2f>? = null
+    private var pendingQuadFrames = 0
     private var lineConfidence = 0
     private var frameAspect = 16f / 9f
 
-    // Smoothed sub-key alignment from black-key column line correlation
-    private var smoothKeyShiftU: Float = 0f
-    private var smoothKeyScaleU: Float = 1f
+    private var refinementOffsets: List<Point2f>? = null
 
     // Hysteresis + cooldown for one-shot full-pipeline bitmap flip requests
     private var pendingFlipX: Boolean = false
@@ -100,9 +96,21 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     companion object {
         private const val MARKER_TO_KB_GAP_RATIO = 0.146f
-        private const val MARKER_MEMORY_MS = 900L
         private const val FLIP_COOLDOWN_MS = 1_200L
         private const val KEY_PROFILE_BINS_PER_WHITE_KEY = 8
+        private const val SHALLOW_TAPER_FLOOR = 0.65f
+        private const val QUAD_DEADBAND = 0.0035f
+        private const val QUAD_JUMP_THRESHOLD = 0.035f
+        private const val QUAD_AGREEMENT = 0.012f
+        private const val QUAD_CONFIRM_FRAMES = 3
+        private const val QUAD_ALPHA = 0.15f
+        private const val REFINEMENT_ALPHA = 0.10f
+        private val DEFAULT_CORNERS = listOf(
+            Point2f(0.085f, 0.25f),
+            Point2f(0.915f, 0.25f),
+            Point2f(0.955f, 0.78f),
+            Point2f(0.045f, 0.78f),
+        )
     }
 
     init {
@@ -131,43 +139,48 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     @Synchronized
     fun resetMemory() {
-        for (i in 0..3) {
-            trackedMarkers[i] = null
-        }
-        smoothKeyShiftU = 0f
-        smoothKeyScaleU = 1f
-        lastCompleteQuad = null
+        refinementOffsets = null
         lineConfidence = 0
         linesLocked = false
+        clearPendingCandidate()
+    }
+
+    private fun clearPendingCandidate() {
+        pendingQuad = null
+        pendingQuadFrames = 0
         pendingFlipX = false
         pendingFlipY = false
         pendingFlipFrames = 0
     }
 
     @Synchronized
+    fun resetCalibration() {
+        if (isLocked) return
+        resetMemory()
+        hasCalibratedQuad = false
+        corners = DEFAULT_CORNERS
+        recomputeFromCorners(corners)
+    }
+
+    @Synchronized
     fun updateManualCorners(newCorners: List<Point2f>) {
-        if (newCorners.size != 4 || isLocked) return
+        if (newCorners.size != 4 || isLocked || !recomputeFromCorners(newCorners)) return
+        resetMemory()
+        hasCalibratedQuad = true
         corners = newCorners
-        linesLocked = false
-        lineConfidence = 0
-        lastCompleteQuad = null
-        recomputeFromCorners(newCorners)
     }
 
     @Synchronized
     fun updateKeyboardSize(size: Int) {
         if (size == profileKeyboardSize) return
         profileKeyboardSize = size
-        smoothKeyShiftU = 0f
-        smoothKeyScaleU = 1f
-        lineConfidence = 0
-        linesLocked = false
-        estimatedTiltDeg = estimateCameraTiltDeg(corners)
+        resetMemory()
     }
 
     @Synchronized
     fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
+            clearPendingCandidate()
             return ArucoUpdateResult(false, emptySet(), 0, linesLocked, estimatedTiltDeg)
         }
         frameAspect = frameWidth.toFloat() / frameHeight
@@ -207,7 +220,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         }
 
         val nowMs = System.currentTimeMillis()
-        val visibleIds = HashSet<Int>()
+        val active = arrayOfNulls<FrameMarker>(4)
 
         for ((id, marker) in detections) {
             val (tl, tr, br, bl) = marker
@@ -222,55 +235,15 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             val width = hypot(rawDir.x, rawDir.y).coerceAtLeast(1e-4f)
             val unitDir = Point2f(rawDir.x / width, rawDir.y / width)
 
-            visibleIds.add(id)
-            val prev = trackedMarkers[id]
-            trackedMarkers[id] = if (prev == null || nowMs - prev.lastSeenMs > MARKER_MEMORY_MS) {
-                TrackedMarker(innerCorner, unitDir, width, nowMs)
-            } else {
-                val dist = hypot(innerCorner.x - prev.innerEdgeCorner.x, innerCorner.y - prev.innerEdgeCorner.y)
-                when {
-                    dist < 0.0012f -> prev.copy(lastSeenMs = nowMs)
-                    dist > 0.022f -> TrackedMarker(
-                        innerEdgeCorner = Point2f(
-                            prev.innerEdgeCorner.x * 0.40f + innerCorner.x * 0.60f,
-                            prev.innerEdgeCorner.y * 0.40f + innerCorner.y * 0.60f,
-                        ),
-                        localInwardDir = Point2f(
-                            prev.localInwardDir.x * 0.45f + unitDir.x * 0.55f,
-                            prev.localInwardDir.y * 0.45f + unitDir.y * 0.55f,
-                        ),
-                        localWidth = prev.localWidth * 0.45f + width * 0.55f,
-                        lastSeenMs = nowMs,
-                    )
-                    else -> TrackedMarker(
-                        innerEdgeCorner = Point2f(
-                            prev.innerEdgeCorner.x * 0.76f + innerCorner.x * 0.24f,
-                            prev.innerEdgeCorner.y * 0.76f + innerCorner.y * 0.24f,
-                        ),
-                        localInwardDir = Point2f(
-                            prev.localInwardDir.x * 0.76f + unitDir.x * 0.24f,
-                            prev.localInwardDir.y * 0.76f + unitDir.y * 0.24f,
-                        ),
-                        localWidth = prev.localWidth * 0.76f + width * 0.24f,
-                        lastSeenMs = nowMs,
-                    )
-                }
-            }
+            active[id] = FrameMarker(innerCorner, unitDir, width)
         }
 
-        if (isLocked || visibleIds.size < 3) {
-            if (!isLocked) updateLineConfidence(false)
-            return ArucoUpdateResult(false, visibleIds, visibleIds.size, linesLocked, estimatedTiltDeg)
-        }
-
-        val active = arrayOfNulls<TrackedMarker>(4)
-        var validCount = 0
-        for (i in 0..3) {
-            val m = trackedMarkers[i]
-            if (m != null && i in visibleIds) {
-                active[i] = m
-                validCount++
-            }
+        val visibleIds = detections.keys
+        val validCount = visibleIds.size
+        if (isLocked || validCount < 3 || (validCount == 3 && hasCalibratedQuad)) {
+            clearPendingCandidate()
+            if (!isLocked && validCount < 3) updateLineConfidence(false)
+            return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
         }
 
         val topLineDir = unitVector(active[0]?.innerEdgeCorner, active[1]?.innerEdgeCorner)
@@ -292,94 +265,103 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             )
         }
 
-        val previousQuad = lastCompleteQuad?.takeIf { nowMs - lastCompleteMs <= MARKER_MEMORY_MS }
-        if (validCount == 4 && previousQuad != null) {
-            val shifts = resolved.mapIndexed { i, point ->
-                hypot(point!!.x - previousQuad[i].x, point.y - previousQuad[i].y)
-            }
-            val biggest = shifts.indices.maxByOrNull { shifts[it] }!!
-            if (shifts[biggest] > 0.04f && shifts.indices.all { it == biggest || shifts[it] < 0.016f }) {
-                resolved[biggest] = null
-                validCount = 3
-            }
-        }
         if (validCount == 3) {
             val missing = resolved.indexOfFirst { it == null }
-            resolved[missing] = when {
-                previousQuad != null -> predictMissingCorner(previousQuad, resolved, missing)
-                lastCompleteQuad == null -> completeInitialQuad(resolved, active, missing)
-                else -> null
-            }
+            resolved[missing] = completeInitialQuad(resolved, active, missing)
         }
 
-        if (resolved.all { it != null }) {
-            val arucoOrdered = listOf(resolved[0]!!, resolved[1]!!, resolved[2]!!, resolved[3]!!)
-            if (isValidConvexQuad(arucoOrdered)) {
-                if (validCount == 4) {
-                    lastCompleteQuad = arucoOrdered
-                    lastCompleteMs = nowMs
-                }
-                // Check orientation flip first using ArUco points
-                val wantFlipX = (arucoOrdered[0].x + arucoOrdered[3].x) > (arucoOrdered[1].x + arucoOrdered[2].x)
-                val wantFlipY = (arucoOrdered[0].y + arucoOrdered[1].y) > (arucoOrdered[2].y + arucoOrdered[3].y)
-                var reqX = false
-                var reqY = false
-                if (wantFlipX || wantFlipY) {
-                    if (wantFlipX == pendingFlipX && wantFlipY == pendingFlipY) {
-                        pendingFlipFrames++
-                        if (pendingFlipFrames >= 3 && nowMs - lastFlipRequestMs >= FLIP_COOLDOWN_MS) {
-                            reqX = wantFlipX
-                            reqY = wantFlipY
-                            lastFlipRequestMs = nowMs
-                            pendingFlipFrames = 0
-                        }
-                    } else {
-                        pendingFlipX = wantFlipX
-                        pendingFlipY = wantFlipY
-                        pendingFlipFrames = 1
-                    }
-                    // Update baseline corners while flip is pending
-                    updateLineConfidence(false)
-                    corners = arucoOrdered
-                    recomputeFromCorners(arucoOrdered)
-                    return ArucoUpdateResult(
-                        updated = true,
-                        visibleMarkerIds = visibleIds,
-                        trackedCount = validCount,
-                        linesLocked = false,
-                        estimatedTiltDeg = estimatedTiltDeg,
-                        requestFlipX = reqX,
-                        requestFlipY = reqY,
-                    )
-                } else {
-                    pendingFlipX = false
-                    pendingFlipY = false
-                    pendingFlipFrames = 0
-                }
-
-                // Step 2: Refine quad by measuring the ACTUAL printed 4 border lines + black-key column lines!
-                val (finalQuad, measuredLinesOk) = refineWithPrintedLines(grayMat, frameWidth, frameHeight, arucoOrdered)
-                updateLineConfidence(measuredLinesOk)
-                val maxMovement = corners.indices.maxOf { hypot(corners[it].x - finalQuad[it].x, corners[it].y - finalQuad[it].y) }
-                if (!(linesLocked && !measuredLinesOk && maxMovement < 0.035f)) {
-                    val blend = if (maxMovement < 0.04f) 0.35f else 1f
-                    corners = List(4) { i ->
-                        Point2f(
-                            corners[i].x + (finalQuad[i].x - corners[i].x) * blend,
-                            corners[i].y + (finalQuad[i].y - corners[i].y) * blend,
-                        )
-                    }
-                    recomputeFromCorners(corners)
-                }
-                return ArucoUpdateResult(true, visibleIds, validCount, linesLocked, estimatedTiltDeg)
-            }
+        val markerQuad = resolved.filterNotNull()
+        if (!isValidConvexQuad(markerQuad)) {
+            clearPendingCandidate()
+            updateLineConfidence(false)
+            return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
         }
 
-        updateLineConfidence(false)
-        return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
+        val wantFlipX = (markerQuad[0].x + markerQuad[3].x) > (markerQuad[1].x + markerQuad[2].x)
+        val wantFlipY = (markerQuad[0].y + markerQuad[1].y) > (markerQuad[2].y + markerQuad[3].y)
+        val (measuredQuad, measuredLinesOk) = if (!wantFlipX && !wantFlipY) {
+            refineWithPrintedLines(grayMat, frameWidth, frameHeight, markerQuad)
+        } else {
+            Pair(markerQuad, false)
+        }
+        val nextOffsets = if (measuredLinesOk) {
+            List(4) { i ->
+                val old = refinementOffsets?.get(i) ?: Point2f(0f, 0f)
+                val offset = Point2f(measuredQuad[i].x - markerQuad[i].x, measuredQuad[i].y - markerQuad[i].y)
+                lerpPoint(old, offset, REFINEMENT_ALPHA)
+            }
+        } else {
+            refinementOffsets
+        }
+        val corrected = if (nextOffsets != null && !wantFlipX && !wantFlipY) {
+            List(4) { i -> Point2f(markerQuad[i].x + nextOffsets[i].x, markerQuad[i].y + nextOffsets[i].y) }
+        } else {
+            markerQuad
+        }
+        val candidate = if (isValidConvexQuad(corrected)) corrected else markerQuad
+        val movement = quadDistance(corners, candidate)
+        val jump = hasCalibratedQuad && movement > QUAD_JUMP_THRESHOLD
+        if (jump && !confirmJump(candidate)) {
+            pendingFlipFrames = 0
+            return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
+        }
+        if (!jump) {
+            pendingQuad = null
+            pendingQuadFrames = 0
+        }
+
+        refinementOffsets = nextOffsets
+        updateLineConfidence(measuredLinesOk)
+        val updated = if (!hasCalibratedQuad || movement >= QUAD_DEADBAND) {
+            val blended = if (hasCalibratedQuad) {
+                List(4) { i -> lerpPoint(corners[i], candidate[i], QUAD_ALPHA) }
+            } else {
+                candidate
+            }
+            val next = if (isValidConvexQuad(blended)) blended else if (jump) candidate else null
+            if (next != null && recomputeFromCorners(next)) {
+                corners = next
+                hasCalibratedQuad = true
+                true
+            } else false
+        } else false
+
+        val requestFlip = if (validCount == 4 && (wantFlipX || wantFlipY)) {
+            if (wantFlipX != pendingFlipX || wantFlipY != pendingFlipY) pendingFlipFrames = 0
+            pendingFlipX = wantFlipX
+            pendingFlipY = wantFlipY
+            pendingFlipFrames++
+            if (pendingFlipFrames >= QUAD_CONFIRM_FRAMES && nowMs - lastFlipRequestMs >= FLIP_COOLDOWN_MS) {
+                lastFlipRequestMs = nowMs
+                pendingFlipFrames = 0
+                true
+            } else false
+        } else {
+            pendingFlipFrames = 0
+            false
+        }
+        return ArucoUpdateResult(updated, visibleIds, validCount, linesLocked, estimatedTiltDeg,
+            requestFlip && wantFlipX, requestFlip && wantFlipY)
     }
 
-    private fun completeInitialQuad(current: Array<Point2f?>, markers: Array<TrackedMarker?>, missing: Int): Point2f? {
+    private fun confirmJump(candidate: List<Point2f>): Boolean {
+        val pending = pendingQuad
+        if (pending == null || quadDistance(pending, candidate) > QUAD_AGREEMENT) {
+            pendingQuad = candidate
+            pendingQuadFrames = 1
+        } else if (pendingQuadFrames < QUAD_CONFIRM_FRAMES) {
+            pendingQuadFrames++
+        }
+        return pendingQuadFrames >= QUAD_CONFIRM_FRAMES
+    }
+
+    private fun quadDistance(a: List<Point2f>, b: List<Point2f>): Float =
+        a.indices.maxOf { i -> hypot(a[i].x - b[i].x, a[i].y - b[i].y) }
+
+    private fun lerpPoint(from: Point2f, to: Point2f, alpha: Float): Point2f =
+        Point2f(from.x + (to.x - from.x) * alpha, from.y + (to.y - from.y) * alpha)
+
+    private fun completeInitialQuad(current: Array<Point2f?>, markers: Array<FrameMarker?>, missing: Int): Point2f? {
         val rowMate = missing xor 1
         val opposite = (missing + 2) % 4
         val columnMate = opposite xor 1
@@ -403,25 +385,6 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             ) return refined
         }
         return parallelogram.takeIf { isValidConvexQuad(List(4) { i -> if (i == missing) it else current[i]!! }) }
-    }
-
-    private fun predictMissingCorner(previous: List<Point2f>, current: Array<Point2f?>, missing: Int): Point2f? {
-        val indices = current.indices.filter { it != missing }
-        val (i, j, k) = indices
-        val a = previous[i]
-        val b = previous[j]
-        val c = previous[k]
-        val target = previous[missing]
-        val determinant = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
-        if (abs(determinant) < 1e-5f) return null
-        val s = ((target.x - a.x) * (c.y - a.y) - (target.y - a.y) * (c.x - a.x)) / determinant
-        val t = ((b.x - a.x) * (target.y - a.y) - (b.y - a.y) * (target.x - a.x)) / determinant
-        val p = current[i]!!
-        val q = current[j]!!
-        val r = current[k]!!
-        val x = p.x + s * (q.x - p.x) + t * (r.x - p.x)
-        val y = p.y + s * (q.y - p.y) + t * (r.y - p.y)
-        return if (x in 0f..1f && y in 0f..1f && hypot(x - target.x, y - target.y) < 0.09f) Point2f(x, y) else null
     }
 
     private fun updateLineConfidence(matched: Boolean) {
@@ -483,13 +446,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                 )
                 val maxShift = (0..3).maxOf { hypot(cand[it].x - arucoQuad[it].x, cand[it].y - arucoQuad[it].y) }
                 if (maxShift < 0.036f && isValidConvexQuad(cand)) {
-                    // Blend strongly toward the measured border lines for jitter-free lock
-                    refinedQuad = List(4) { i ->
-                        Point2f(
-                            arucoQuad[i].x * 0.20f + cand[i].x * 0.80f,
-                            arucoQuad[i].y * 0.20f + cand[i].y * 0.80f,
-                        )
-                    }
+                    refinedQuad = cand
                     borderOk = true
                 }
             }
@@ -501,10 +458,8 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             val keyMatch = measureBlackKeyColumnAlignment(grayBytes, w, h, tempH)
             if (keyMatch != null) {
                 val (bestShift, bestScale) = keyMatch
-                smoothKeyShiftU = smoothKeyShiftU * 0.78f + bestShift * 0.22f
-                smoothKeyScaleU = smoothKeyScaleU * 0.78f + bestScale * 0.22f
-                val uLeft = (smoothKeyShiftU + (1f - smoothKeyScaleU) * 0.5f).coerceIn(-0.016f, 0.016f)
-                val uRight = (1f + smoothKeyShiftU - (1f - smoothKeyScaleU) * 0.5f).coerceIn(0.984f, 1.016f)
+                val uLeft = (bestShift + (1f - bestScale) * 0.5f).coerceIn(-0.016f, 0.016f)
+                val uRight = (1f + bestShift - (1f - bestScale) * 0.5f).coerceIn(0.984f, 1.016f)
                 val adjusted = listOf(
                     projectWithH(tempH, uLeft, 0f),
                     projectWithH(tempH, uRight, 0f),
@@ -818,15 +773,15 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         }
     }
 
-    private fun recomputeFromCorners(quad: List<Point2f>) {
-        val pair = computeHomographyArrays(quad) ?: return
+    private fun recomputeFromCorners(quad: List<Point2f>): Boolean {
+        val pair = computeHomographyArrays(quad) ?: return false
         transform = pair
         estimatedTiltDeg = estimateCameraTiltDeg(quad)
+        return true
     }
 
     /**
-     * Estimates camera viewing elevation angle (90° = straight overhead)
-     * from perspective trapezoid foreshortening of the printed keyboard rectangle.
+     * Maps perspective taper to a 20°–90° elevation cue without assuming a print size.
      */
     private fun estimateCameraTiltDeg(q: List<Point2f>): Float {
         if (q.size != 4) return 75f
@@ -834,20 +789,13 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         val topY = q[1].y - q[0].y
         val bottomX = (q[2].x - q[3].x) * frameAspect
         val bottomY = q[2].y - q[3].y
-        val widthX = (topX + bottomX) * 0.5f
-        val widthY = (topY + bottomY) * 0.5f
-        val depthX = (q[3].x + q[2].x - q[0].x - q[1].x) * 0.5f * frameAspect
-        val depthY = (q[3].y + q[2].y - q[0].y - q[1].y) * 0.5f
-        val width = hypot(widthX, widthY).coerceAtLeast(1e-3f)
-        val height = abs(widthX * depthY - widthY * depthX) / width
-        val expectedDepthToWidth = 150f / if (profileKeyboardSize == 88) 1222f else 846f
-        val relativeDepth = height / width / expectedDepthToWidth
         val topWidth = hypot(topX, topY)
         val bottomWidth = hypot(bottomX, bottomY)
-        if (relativeDepth >= 0.90f && min(topWidth, bottomWidth) >= 0.97f * max(topWidth, bottomWidth)) {
-            return 90f
-        }
-        return Math.toDegrees(asin(relativeDepth.coerceIn(0f, 1f)).toDouble()).toFloat()
+        val maxWidth = max(topWidth, bottomWidth)
+        if (!maxWidth.isFinite() || maxWidth < 1e-3f) return 75f
+        val taper = min(topWidth, bottomWidth) / maxWidth
+        val elevation = ((taper - SHALLOW_TAPER_FLOOR) / (1f - SHALLOW_TAPER_FLOOR)).coerceIn(0f, 1f)
+        return 20f + 70f * elevation
     }
 
     private fun projectWithH(m: DoubleArray, x: Float, y: Float): Point2f? {
