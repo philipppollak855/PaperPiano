@@ -303,9 +303,13 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                 validCount = 3
             }
         }
-        if (validCount == 3 && previousQuad != null) {
+        if (validCount == 3) {
             val missing = resolved.indexOfFirst { it == null }
-            resolved[missing] = predictMissingCorner(previousQuad, resolved, missing)
+            resolved[missing] = when {
+                previousQuad != null -> predictMissingCorner(previousQuad, resolved, missing)
+                lastCompleteQuad == null -> completeInitialQuad(resolved, active, missing)
+                else -> null
+            }
         }
 
         if (resolved.all { it != null }) {
@@ -373,6 +377,32 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
         updateLineConfidence(false)
         return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
+    }
+
+    private fun completeInitialQuad(current: Array<Point2f?>, markers: Array<TrackedMarker?>, missing: Int): Point2f? {
+        val rowMate = missing xor 1
+        val opposite = (missing + 2) % 4
+        val columnMate = opposite xor 1
+        val row = current[rowMate]!!
+        val diagonal = current[opposite]!!
+        val column = current[columnMate]!!
+        val dx = column.x - diagonal.x
+        val dy = column.y - diagonal.y
+        val parallelogram = Point2f(row.x + dx, row.y + dy)
+        val rowMarker = markers[rowMate]
+        val diagonalMarker = markers[opposite]
+        if (rowMarker != null && diagonalMarker != null) {
+            val rowSpan = hypot(dx, dy)
+            val ratio = (rowMarker.localWidth / diagonalMarker.localWidth).coerceIn(0.88f, 1.12f)
+            val refined = Point2f(
+                row.x + rowMarker.localInwardDir.x * rowSpan * ratio,
+                row.y + rowMarker.localInwardDir.y * rowSpan * ratio,
+            )
+            if (hypot(refined.x - parallelogram.x, refined.y - parallelogram.y) <= rowSpan * 0.15f &&
+                isValidConvexQuad(List(4) { i -> if (i == missing) refined else current[i]!! })
+            ) return refined
+        }
+        return parallelogram.takeIf { isValidConvexQuad(List(4) { i -> if (i == missing) it else current[i]!! }) }
     }
 
     private fun predictMissingCorner(previous: List<Point2f>, current: Array<Point2f?>, missing: Int): Point2f? {
@@ -800,14 +830,24 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
      */
     private fun estimateCameraTiltDeg(q: List<Point2f>): Float {
         if (q.size != 4) return 75f
-        val widthX = (q[1].x - q[0].x + q[2].x - q[3].x) * 0.5f * frameAspect
-        val widthY = (q[1].y - q[0].y + q[2].y - q[3].y) * 0.5f
+        val topX = (q[1].x - q[0].x) * frameAspect
+        val topY = q[1].y - q[0].y
+        val bottomX = (q[2].x - q[3].x) * frameAspect
+        val bottomY = q[2].y - q[3].y
+        val widthX = (topX + bottomX) * 0.5f
+        val widthY = (topY + bottomY) * 0.5f
         val depthX = (q[3].x + q[2].x - q[0].x - q[1].x) * 0.5f * frameAspect
         val depthY = (q[3].y + q[2].y - q[0].y - q[1].y) * 0.5f
         val width = hypot(widthX, widthY).coerceAtLeast(1e-3f)
         val height = abs(widthX * depthY - widthY * depthX) / width
-        val expectedAspect = if (profileKeyboardSize == 88) 0.28f * 36f / 52f else 0.28f
-        return Math.toDegrees(asin((height / width / expectedAspect).coerceIn(0f, 1f)).toDouble()).toFloat()
+        val expectedDepthToWidth = 150f / if (profileKeyboardSize == 88) 1222f else 846f
+        val relativeDepth = height / width / expectedDepthToWidth
+        val topWidth = hypot(topX, topY)
+        val bottomWidth = hypot(bottomX, bottomY)
+        if (relativeDepth >= 0.90f && min(topWidth, bottomWidth) >= 0.97f * max(topWidth, bottomWidth)) {
+            return 90f
+        }
+        return Math.toDegrees(asin(relativeDepth.coerceIn(0f, 1f)).toDouble()).toFloat()
     }
 
     private fun projectWithH(m: DoubleArray, x: Float, y: Float): Point2f? {
@@ -840,7 +880,11 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         val backScale = hypot(back.x - backInside.x, back.y - backInside.y)
         val nearScale = max(frontScale, backScale)
         val verticalScale = (along / nearScale.coerceAtLeast(1e-8f)).coerceIn(0.35f, 1f)
-        val shallow = ((65f - estimatedTiltDeg) / 40f).coerceIn(0f, 1f)
+        val shallow = if (nearScale > 1.02f * min(frontScale, backScale)) {
+            ((65f - estimatedTiltDeg) / 40f).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
         val side = hypot(across.x - center.x, across.y - center.y)
         val inset = minOf(0.012f, distalLength * 0.20f * shallow, along * 6f, side * 3f)
         val direction = if (backScale > frontScale * 1.02f) -1f else 1f
