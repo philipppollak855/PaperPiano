@@ -77,7 +77,7 @@ private class OneEuroFilter1D(
 }
 
 /**
- * Modul B & C: Eigenständige optische 61-Tasten-Erkennung (funktioniert komplett OHNE Klopfgeräusch!)
+ * Modul B & C: Eigenständige optische Tastenerkennung (funktioniert komplett OHNE Klopfgeräusch!)
  * Kombiniert alle 5 physikalischen Signale zu einem transparenten Live-PressScore (0..1) pro Finger:
  * 1) 2-Sekunden-Papier-Kalibrierung (gelernte Tischoberfläche pro Finger für deine exakte Kamera-Position)
  * 2) Echte 3D-Gelenkwinkel-Änderung (PIP/DIP-Knick in Grad — immun gegen Z-Rauschen & Lichtwechsel)
@@ -88,6 +88,7 @@ private class OneEuroFilter1D(
 class KeyboardMapper(
     private val debounceMs: Long = 45L,
     private val maxPolyphony: Int = 10,
+    keyboardSize: Int = 61,
 ) {
     private val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
     private val blackSemitones = setOf(1, 3, 6, 8, 10)
@@ -100,10 +101,25 @@ class KeyboardMapper(
     )
     private val blackHeight = 0.62f
 
-    val keys: List<KeySpec> = buildKeys61()
-    private val keyByMidi: Map<Int, KeySpec> = keys.associateBy { it.midi }
-    private val whiteKeys = keys.filter { !it.isBlack }
-    private val blackKeys = keys.filter { it.isBlack }
+    var keyboardSize: Int = if (keyboardSize == 88) 88 else 61
+        private set
+    var keys: List<KeySpec> = buildKeys(this.keyboardSize)
+        private set
+    private var keyByMidi: Map<Int, KeySpec> = keys.associateBy { it.midi }
+    private var whiteKeys = keys.filter { !it.isBlack }
+    private var blackKeys = keys.filter { it.isBlack }
+
+    fun switchKeyboardSize(size: Int): List<NoteEvent> {
+        if ((size != 61 && size != 88) || keyboardSize == size) return emptyList()
+        val released = resetAllActive()
+        val layout = buildKeys(size)
+        keys = layout
+        keyByMidi = layout.associateBy { it.midi }
+        whiteKeys = layout.filterNot { it.isBlack }
+        blackKeys = layout.filter { it.isBlack }
+        keyboardSize = size
+        return released
+    }
 
     private data class PaperTouchCalibration(
         val touchDip: Float,
@@ -233,24 +249,25 @@ class KeyboardMapper(
     }
 
     fun hitTest(u: Float, v: Float): KeySpec? {
-        if (u < 0f || u > 1f || v < 0f || v > 1f) return null
+        if (!u.isFinite() || !v.isFinite() || u < 0f || u > 1f || v < 0f || v > 1f) return null
         if (v <= blackHeight) {
             for (bk in blackKeys) {
                 if (u in bk.u0..bk.u1) return bk
             }
         }
-        val idx = (u * 36f).toInt().coerceIn(0, whiteKeys.lastIndex)
+        val idx = (u * whiteKeys.size).toInt().coerceIn(0, whiteKeys.lastIndex)
         return whiteKeys[idx]
     }
 
     private fun isStillInsideHeldKey(midi: Int, u: Float, v: Float): Boolean {
         val k = keyByMidi[midi] ?: return false
+        val edgeHysteresis = KEY_EDGE_HYSTERESIS_U * 36f / whiteKeys.size
         if (u < -0.02f || u > 1.02f || v < -0.04f || v > 1.06f) return false
         if (k.isBlack) {
-            return u in (k.u0 - KEY_EDGE_HYSTERESIS_U)..(k.u1 + KEY_EDGE_HYSTERESIS_U) &&
+            return u in (k.u0 - edgeHysteresis)..(k.u1 + edgeHysteresis) &&
                 v <= (k.v1 + KEY_EDGE_HYSTERESIS_V)
         }
-        val insideWhite = u in (k.u0 - KEY_EDGE_HYSTERESIS_U)..(k.u1 + KEY_EDGE_HYSTERESIS_U)
+        val insideWhite = u in (k.u0 - edgeHysteresis)..(k.u1 + edgeHysteresis)
         if (!insideWhite) return false
         if (v < blackHeight - KEY_EDGE_HYSTERESIS_V) {
             for (bk in blackKeys) {
@@ -665,13 +682,14 @@ class KeyboardMapper(
         }
     }
 
-    private fun buildKeys61(): List<KeySpec> {
-        val result = ArrayList<KeySpec>(61)
-        val whiteStep = 1f / 36f
+    private fun buildKeys(size: Int): List<KeySpec> {
+        val result = ArrayList<KeySpec>(size)
+        val whiteStep = if (size == 88) 1f / 52f else 1f / 36f
+        val midiRange = if (size == 88) 21..108 else 36..96
         val blackHalf = (whiteStep * 0.60f) / 2f
         var whiteIdx = 0
 
-        for (midi in 36..96) {
+        for (midi in midiRange) {
             val semi = midi % 12
             val isBlack = semi in blackSemitones
             if (!isBlack) {

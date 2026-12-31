@@ -411,7 +411,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
   // On-demand redraw whenever any visual state changes
   useEffect(() => {
     drawCanvasRef.current();
-  }, [cameraMode, ultraWideZoom, focusAeLocked, quadCorners, isLocked, activeNotes, fingertips, showOverlay]);
+  }, [cameraMode, ultraWideZoom, focusAeLocked, quadCorners, isLocked, activeNotes, fingertips, showOverlay, keyboardSize]);
 
   // Redraw when container resizes
   useEffect(() => {

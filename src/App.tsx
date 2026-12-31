@@ -63,6 +63,7 @@ import {
 type AppTab = 'hud' | 'partner' | 'template' | 'android';
 type UiDesignId = 'atelier-light' | 'midnight-glass' | 'concert-warm' | 'classic-studio';
 
+const KEYBOARD_SIZE_STORAGE_KEY = 'paperpiano_keyboard_size';
 const UI_DESIGNS: Record<UiDesignId, string> = {
   'atelier-light': 'Atelier · Hell',
   'midnight-glass': 'Midnight · Glas',
@@ -118,7 +119,7 @@ export default function App() {
   const appRef = useRef<HTMLDivElement>(null);
   const [keyboardSize, setKeyboardSize] = useState<KeyboardSize>(() => {
     try {
-      return localStorage.getItem('paperpiano_keyboard_size') === '88' ? 88 : 61;
+      return localStorage.getItem(KEYBOARD_SIZE_STORAGE_KEY) === '88' ? 88 : 61;
     } catch {
       return 61;
     }
@@ -176,7 +177,6 @@ export default function App() {
   const [sustainEnabled, setSustainEnabled] = useState<boolean>(false);
   const [sensitivity, setSensitivity] = useState<number>(0.65);
   const [masterVolume, setMasterVolume] = useState<number>(0.8);
-  const unmutedVolumeRef = useRef(0.8);
   const [dynamicsProfile, setDynamicsProfile] = useState<DynamicsProfile>('natural');
   const [midiExpression, setMidiExpression] = useState(true);
   const [reverbMix, setReverbMix] = useState<number>(0.2);
@@ -327,12 +327,26 @@ export default function App() {
     }
   }, [uiDesign]);
 
-  useEffect(() => {
+  const handleKeyboardSizeChange = (size: KeyboardSize) => {
+    setKeyboardSize(size);
     try {
-      localStorage.setItem('paperpiano_keyboard_size', String(keyboardSize));
+      localStorage.setItem(KEYBOARD_SIZE_STORAGE_KEY, String(size));
     } catch {
       // The app still works when storage is unavailable.
     }
+  };
+
+  useEffect(() => {
+    const syncKeyboardSize = (event: StorageEvent) => {
+      if (event.key === KEYBOARD_SIZE_STORAGE_KEY && event.storageArea === window.localStorage) {
+        setKeyboardSize(event.newValue === '88' ? 88 : 61);
+      }
+    };
+    window.addEventListener('storage', syncKeyboardSize);
+    return () => window.removeEventListener('storage', syncKeyboardSize);
+  }, []);
+
+  useEffect(() => {
     const detector = tapDetectorRef.current;
     if (detector?.getConfig().keyboardSize === keyboardSize) return;
     for (const event of detector?.updateConfig({ keyboardSize }) ?? []) triggerNoteOff(event.midi);
@@ -374,10 +388,14 @@ export default function App() {
   };
 
   const handleVolumeChange = (val: number) => {
-    if (val > 0) unmutedVolumeRef.current = val;
     setMasterVolume(val);
-    audioRef.current?.setMasterVolume(val);
   };
+
+  const handleTogglePcAudio = () => setPcAudioEnabled((enabled) => !enabled);
+
+  useEffect(() => {
+    audioRef.current?.setMasterVolume(pcAudioEnabled ? masterVolume : 0);
+  }, [masterVolume, pcAudioEnabled]);
 
   const handleReverbChange = (val: number) => {
     setReverbMix(val);
@@ -975,7 +993,7 @@ export default function App() {
         <div className="studio-header-actions">
           <div className="studio-segment" role="group" aria-label="Tastenanzahl">
             {([61, 88] as const).map((size) => (
-              <button type="button" key={size} aria-pressed={keyboardSize === size} onClick={() => setKeyboardSize(size)}>
+              <button type="button" key={size} aria-pressed={keyboardSize === size} onClick={() => handleKeyboardSizeChange(size)}>
                 {size} Tasten
               </button>
             ))}
@@ -987,13 +1005,8 @@ export default function App() {
             </select>
           </label>
           {(activeTab === 'hud' || activeTab === 'partner') && (
-            <button type="button" className="studio-chip" title="Audio" aria-label="Audio" aria-pressed={masterVolume > 0 && (activeTab !== 'partner' || pcAudioEnabled)}
-              onClick={() => {
-                if (activeTab === 'partner' && !pcAudioEnabled) setPcAudioEnabled(true);
-                if (masterVolume === 0) handleVolumeChange(unmutedVolumeRef.current);
-                else if (activeTab !== 'partner' || pcAudioEnabled) handleVolumeChange(0);
-              }}>
-              {masterVolume > 0 && (activeTab !== 'partner' || pcAudioEnabled) ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            <button type="button" className="studio-chip" title="Audio" aria-label="Audio" aria-pressed={pcAudioEnabled} onClick={handleTogglePcAudio}>
+              {pcAudioEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
             </button>
           )}
           {(activeTab === 'hud' || activeTab === 'partner') && (
@@ -1337,7 +1350,7 @@ export default function App() {
           sustainEnabled={sustainEnabled}
           onToggleSustain={handleToggleSustain}
           pcAudioEnabled={pcAudioEnabled}
-          onTogglePcAudio={() => setPcAudioEnabled((v) => !v)}
+          onTogglePcAudio={handleTogglePcAudio}
           masterVolume={masterVolume}
           onMasterVolumeChange={handleVolumeChange}
           reverbMix={reverbMix}
@@ -1349,7 +1362,7 @@ export default function App() {
         />
       )}
 
-      {activeTab === 'template' && <PrintableTemplateView keyboardSize={keyboardSize} onKeyboardSizeChange={setKeyboardSize} />}
+      {activeTab === 'template' && <PrintableTemplateView keyboardSize={keyboardSize} onKeyboardSizeChange={handleKeyboardSizeChange} />}
 
       {activeTab === 'android' && (
         <AndroidProjectExplorer onDownloadZip={handleDownloadAndroidZip} />

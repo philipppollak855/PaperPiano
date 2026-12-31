@@ -356,7 +356,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Fern-Kalibrierung der Android-Kamera"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-5"
+      className="studio-dark-dialog fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-5"
     >
       <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/[0.12] bg-[#0A0F1A] text-slate-100 shadow-[0_30px_90px_rgba(0,0,0,0.85)]">
         {/* Header */}
@@ -371,7 +371,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
               </h2>
               <p className="text-[11px] text-slate-400">
                 {isConnected
-                  ? `Verbunden mit Handy (Code ${pairingCode}) · Winkel ${tiltDeg}° (${tiltDeg < 65 ? 'Flachwinkel' : 'Draufsicht'})`
+                  ? `Verbunden mit Handy (Code ${pairingCode})${calibState?.keyboardSize ? ` · ${calibState.keyboardSize} Tasten` : ''} · Winkel ${tiltDeg}° (${tiltDeg < 65 ? 'Flachwinkel' : 'Draufsicht'})`
                   : 'Bitte zuerst über Handy-Code verbinden, um das Live-Kamerabild zu steuern.'}
               </p>
             </div>

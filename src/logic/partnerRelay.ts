@@ -3,6 +3,7 @@ import {
   serializePartnerMessage,
   type PartnerMessage,
 } from './partnerVisualizer';
+import type { KeyboardSize } from './keyboardGeometry';
 
 export const PARTNER_RELAY_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -45,6 +46,7 @@ export interface RemoteCalibState {
   paperCalibrated: boolean;
   linesLocked: boolean;
   tiltDeg: number;
+  keyboardSize?: KeyboardSize;
   snapshotJpg?: string;
 }
 
@@ -318,6 +320,7 @@ export function parseRelayEnvelope(
                 : 0.65,
             paperCalibrated: Boolean(obj.paperCalibrated),
             linesLocked: Boolean(obj.linesLocked),
+            keyboardSize: obj.keyboardSize === 61 || obj.keyboardSize === 88 ? obj.keyboardSize : undefined,
             tiltDeg:
               typeof obj.tiltDeg === 'number' && Number.isFinite(obj.tiltDeg)
                 ? Math.round(obj.tiltDeg)

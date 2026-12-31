@@ -104,6 +104,16 @@ test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and 
   assert.equal(noteEnv.message.midi, 64);
 });
 
+test('calibration relay accepts both keyboard sizes and ignores missing or invalid sizes', () => {
+  const corners = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+  for (const [keyboardSize, expected] of [[61, 61], [88, 88], [undefined, undefined], [76, undefined], ['88', undefined]]) {
+    const envelope = parseRelayEnvelope(JSON.stringify({ type: 'calibState', corners, keyboardSize }), 'pc');
+    assert.ok(envelope?.kind === 'calibState');
+    assert.equal(envelope.payload.keyboardSize, expected);
+  }
+  assert.equal(parseRelayEnvelope(JSON.stringify({ type: 'calibState', corners: [], keyboardSize: 88 }), 'pc'), null);
+});
+
 test('buildAllTileSvgFiles generates separate 1:1 mm paper-sized SVG files per sheet (e.g. 2x A3)', () => {
   const layout600A3 = computePrintLayout(600, 'A3');
   assert.equal(layout600A3.tiles.length, 2);

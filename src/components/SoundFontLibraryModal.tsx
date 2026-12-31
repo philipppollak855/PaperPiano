@@ -73,7 +73,7 @@ export const SoundFontLibraryModal: React.FC<SoundFontLibraryModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      className="studio-dark-dialog fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="sf2-library-title"

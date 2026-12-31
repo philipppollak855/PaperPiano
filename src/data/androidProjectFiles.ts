@@ -167,7 +167,7 @@ export const ANDROID_PROJECT_FILES: readonly AndroidProjectFile[] = [
     path: 'app/src/main/java/com/example/paperpiano/logic/KeyboardMapper.kt',
     module: 'Modul C · Hand-Tracking',
     language: 'kotlin',
-    summary: '61-Tasten-Mapping (C2–C7, schwarze Tasten priorisiert), hybride Tap-Erkennung, 40ms Debounce.',
+    summary: 'Umschaltbares 61-/88-Tasten-Mapping (C2–C7 / A0–C8), schwarze Tasten priorisiert, hybride Tap-Erkennung.',
     content: keyboardMapperKt,
   },
   {

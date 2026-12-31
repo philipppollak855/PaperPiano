@@ -79,6 +79,9 @@ class MainActivity : ComponentActivity() {
     private var micTriggerEnabled by mutableStateOf(true)
     private var sustainEnabled by mutableStateOf(false)
     private var sensitivity by mutableFloatStateOf(0.55f)
+    private var keyboardSize by mutableIntStateOf(61)
+    @Volatile
+    private var keyboardLayoutVersion = 0
     private var fps by mutableIntStateOf(60)
     private var activeMidiNotes by mutableStateOf<Set<Int>>(emptySet())
     private var latestFingertips by mutableStateOf<List<FingertipPoint>>(emptyList())
@@ -188,7 +191,10 @@ class MainActivity : ComponentActivity() {
         enterImmersiveMode()
         OpenCVLoader.initLocal()
 
-        arucoHomography = ArucoHomography()
+        val savedSize = getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE).getInt("keyboard_size", 61)
+        keyboardMapper.switchKeyboardSize(savedSize)
+        keyboardSize = keyboardMapper.keyboardSize
+        arucoHomography = ArucoHomography(keyboardSize)
         appUpdater = AppUpdater(this)
         val restoredCorners = loadSavedCorners()
         if (restoredCorners != null) {
@@ -297,7 +303,9 @@ class MainActivity : ComponentActivity() {
                 val snapshotActiveNotes: Set<Int>
                 val livePressScores: Map<Int, Float>
                 val livePressedFingers: Set<Int>
+                val frameLayoutVersion: Int
                 synchronized(mapperLock) {
+                    frameLayoutVersion = keyboardLayoutVersion
                     val tapEv = if (micTriggerEnabled) acousticMonitor.recentTapEvent(nowMs) else null
                     val frameRes = keyboardMapper.processFrame(
                         samples = mappedSamples,
@@ -339,8 +347,10 @@ class MainActivity : ComponentActivity() {
 
                 // Always update Jetpack Compose mutableState on the Main/UI thread!
                 runOnUiThread {
-                    latestFingertips = visualTips
-                    activeMidiNotes = snapshotActiveNotes
+                    if (frameLayoutVersion == keyboardLayoutVersion) {
+                        latestFingertips = visualTips
+                        activeMidiNotes = snapshotActiveNotes
+                    }
                 }
             } catch (_: Throwable) {
                 // Keep hand-tracking callback resilient against transient errors
@@ -380,7 +390,7 @@ class MainActivity : ComponentActivity() {
                                 val gray = Mat()
                                 Utils.bitmapToMat(bitmap, rgba)
                                 Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
+                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height, keyboardSize)
                                 rgba.release()
                                 gray.release()
                                 val updatedCorners = if (res.updated) arucoHomography.corners else null
@@ -551,6 +561,8 @@ class MainActivity : ComponentActivity() {
                 fps = fps,
                 latencyMs = audioEngine.getLatencyMs(),
                 activeNotesLabel = activeLabel,
+                keyboardSize = keyboardSize,
+                onSelectKeyboardSize = ::selectKeyboardSize,
                 keys = keyboardMapper.keys,
                 activeMidiNotes = activeMidiNotes,
                 guideLeftNotes = guideLeftNotes,
@@ -1031,12 +1043,36 @@ class MainActivity : ComponentActivity() {
         }.getOrNull()
     }
 
+    private fun selectKeyboardSize(size: Int) {
+        if ((size != 61 && size != 88) || size == keyboardSize) return
+        synchronized(mapperLock) {
+            for (event in keyboardMapper.switchKeyboardSize(size)) {
+                if (event is NoteEvent.NoteOff) audioEngine.noteOff(event.midi)
+            }
+            if (sustainEnabled) {
+                audioEngine.setSustain(false)
+                audioEngine.setSustain(true)
+                partnerStream.sendSustain(false)
+            }
+            partnerStream.sendAllNotesOff()
+            if (sustainEnabled) partnerStream.sendSustain(true)
+            activeMidiMirror.clear()
+            keyboardLayoutVersion++
+            keyboardSize = size
+        }
+        activeMidiNotes = emptySet()
+        latestFingertips = emptyList()
+        getSharedPreferences("paperpiano_prefs", Context.MODE_PRIVATE)
+            .edit().putInt("keyboard_size", size).apply()
+        if (partnerStream.isConnected) sendRemoteCalibState(null)
+    }
+
     private fun sendRemoteCalibState(snapshotJpgBase64: String?) {
         val c = arucoHomography.corners
         if (c.size != 4) return
         val cornersJson = c.joinToString(",") { "[${"%.4f".format(java.util.Locale.US, it.x)},${"%.4f".format(java.util.Locale.US, it.y)}]" }
         val snapPart = if (snapshotJpgBase64 != null) ""","snapshotJpg":"$snapshotJpgBase64"""" else ""
-        val body = """{"type":"calibState","corners":[$cornersJson],"isLocked":$isLocked,"autoAruco":$autoArucoEnabled,"mirrorX":$activeMirrorX,"mirrorY":$activeMirrorY,"torch":$torchEnabled,"micTrigger":$micTriggerEnabled,"sensitivity":${"%.2f".format(java.util.Locale.US, sensitivity)},"paperCalibrated":$paperCalibrated,"linesLocked":$linesLocked,"tiltDeg":${cameraTiltDeg.toInt()}$snapPart"""
+        val body = """{"type":"calibState","corners":[$cornersJson],"keyboardSize":$keyboardSize,"isLocked":$isLocked,"autoAruco":$autoArucoEnabled,"mirrorX":$activeMirrorX,"mirrorY":$activeMirrorY,"torch":$torchEnabled,"micTrigger":$micTriggerEnabled,"sensitivity":${"%.2f".format(java.util.Locale.US, sensitivity)},"paperCalibrated":$paperCalibrated,"linesLocked":$linesLocked,"tiltDeg":${cameraTiltDeg.toInt()}$snapPart"""
         partnerStream.sendCalibState(body)
     }
 
@@ -1159,7 +1195,7 @@ class MainActivity : ComponentActivity() {
                             val out = HashSet<Int>(arr.length())
                             for (i in 0 until arr.length()) {
                                 val v = arr.optInt(i, -1)
-                                if (v in 36..96) out.add(v)
+                                if (v in 21..108) out.add(v)
                             }
                             return out
                         }

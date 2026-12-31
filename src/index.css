@@ -321,9 +321,29 @@ input[type="range"].studio-slider::-moz-range-thumb {
   color: var(--studio-ink);
 }
 
-[data-ui-theme="atelier-light"] :is(.text-white, .hover\:text-white:hover) { color: var(--studio-ink); }
-[data-ui-theme="atelier-light"] :is(.bg-\[\#070B14\], .bg-\[\#0B0F1A\], .bg-\[\#080B14\]) { background: var(--studio-surface); }
-[data-ui-theme="atelier-light"] :is(button, select, input):not([type="range"]):is([class*="bg-white/"], [class*="border-white/"]) {
+[data-ui-theme="atelier-light"] .studio-dark-dialog {
+  --color-slate-100: #f1f5f9;
+  --color-slate-200: #e2e8f0;
+  --color-slate-300: #cbd5e1;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #8a99ae;
+  --color-slate-950: #020617;
+  --color-sky-100: #e0f2fe;
+  --color-sky-200: #bae6fd;
+  --color-sky-300: #7dd3fc;
+  --color-emerald-100: #d1fae5;
+  --color-emerald-200: #a7f3d0;
+  --color-emerald-300: #6ee7b7;
+  --color-amber-100: #fef3c7;
+  --color-amber-200: #fde68a;
+  --color-rose-200: #fecdd3;
+  --color-rose-300: #fda4af;
+  color-scheme: dark;
+}
+
+[data-ui-theme="atelier-light"] :is(.text-white, .hover\:text-white:hover):not(:where(.studio-dark-dialog *)) { color: var(--studio-ink); }
+[data-ui-theme="atelier-light"] :is(.bg-\[\#070B14\], .bg-\[\#0B0F1A\], .bg-\[\#080B14\]):not(:where(.studio-dark-dialog *)) { background: var(--studio-surface); }
+[data-ui-theme="atelier-light"] :is(button, select, input):not([type="range"]):is([class*="bg-white/"], [class*="border-white/"]):not(:where(.studio-dark-dialog *)) {
   border-color: var(--studio-line);
   background-color: var(--studio-tint);
 }

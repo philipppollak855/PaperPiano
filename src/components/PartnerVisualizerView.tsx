@@ -495,7 +495,7 @@ function buildInitialShowcaseFx(
 }
 
 export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
-  keyboardSize,
+  keyboardSize: localKeyboardSize,
   dynamicsControl,
   midiExpression,
   onToggleMidiExpression,
@@ -570,6 +570,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const [relayMessageCount, setRelayMessageCount] = useState<number>(0);
   const [remoteCalibOpen, setRemoteCalibOpen] = useState<boolean>(false);
   const [remoteCalibState, setRemoteCalibState] = useState<RemoteCalibState | null>(null);
+  const keyboardSize = remoteCalibState?.keyboardSize ?? localKeyboardSize;
   const [activeDisplayNotes, setActiveDisplayNotes] = useState<Set<number>>(
     () => new Set([60, 64, 81, 84])
   );
@@ -614,8 +615,6 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   visualSettingsRef.current = { effect, noteStyle, effectIntensity, midiExpression };
   const demoPlayingRef = useRef<boolean>(demoPlaying);
   demoPlayingRef.current = demoPlaying;
-  const pcAudioRef = useRef<boolean>(pcAudioEnabled);
-  pcAudioRef.current = pcAudioEnabled;
   const sustainRef = useRef<boolean>(sustainEnabled);
   sustainRef.current = sustainEnabled;
 
@@ -920,9 +919,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           for (const [id, ev] of currentlyAudible) {
             if (!activeDemoNotesRef.current.has(id)) {
               activeDemoNotesRef.current.set(id, ev.midi);
-              if (pcAudioRef.current) {
-                onPlayNote(ev.midi, ev.velocity);
-              }
+              onPlayNote(ev.midi, ev.velocity);
               emitKeyBurst(ev.midi, ev.velocity, ev.hand, false);
             } else if (emitTickRef.current % 2 === 0) {
               emitKeyBurst(ev.midi, ev.velocity, ev.hand, true);
@@ -943,9 +940,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           if (liveHeldNotesRef.current.get(r.midi)?.id === r.id) {
             liveHeldNotesRef.current.delete(r.midi);
           }
-          if (pcAudioRef.current) {
-            onStopNote(r.midi);
-          }
+          onStopNote(r.midi);
         }
 
         const ageEnd = r.endMs === null ? 0 : Math.max(0, nowMs - r.endMs);
@@ -1409,9 +1404,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     const now = performance.now();
     for (const [midi, ribbon] of liveHeldNotesRef.current.entries()) {
       ribbon.endMs = now;
-      if (pcAudioRef.current) {
-        onStopNote(midi);
-      }
+      onStopNote(midi);
     }
     liveHeldNotesRef.current.clear();
     for (const r of liveRibbonsRef.current) {
@@ -1469,9 +1462,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         liveHeldNotesRef.current.set(msg.midi, ribbon);
         liveRibbonsRef.current.push(ribbon);
         emitKeyBurst(msg.midi, msg.velocity, hand, false);
-        if (pcAudioRef.current) {
-          onPlayNote(msg.midi, msg.velocity);
-        }
+        onPlayNote(msg.midi, msg.velocity);
         ensureLoopRunning();
       } else if (msg.type === 'noteOff') {
         if (isRecordingRef.current) {
@@ -1496,9 +1487,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           existing.endMs = now;
           liveHeldNotesRef.current.delete(msg.midi);
         }
-        if (pcAudioRef.current) {
-          onStopNote(msg.midi);
-        }
+        onStopNote(msg.midi);
         ensureLoopRunning();
       } else if (msg.type === 'allNotesOff') {
         releaseAllLiveNotes();
@@ -1966,11 +1955,14 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       if (!isValidPairingCode(clean)) return;
 
       relayRef.current?.disconnect();
+      setRemoteCalibState(null);
+      lastGuideSyncSigRef.current = '';
       releaseAllLiveNotes();
       liveRibbonsRef.current = [];
       const client = new PartnerWssRelayClient('partner_pc', {
         onStateChange: (nextState, peerLabel) => {
           setRelayStatus(nextState);
+          if (nextState !== 'connected') setRemoteCalibState(null);
           if (peerLabel) setPairedPeerLabel(peerLabel);
           if (nextState === 'connected') {
             releaseAllLiveNotes();
