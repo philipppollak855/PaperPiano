@@ -390,12 +390,18 @@ class MainActivity : ComponentActivity() {
                                 val gray = Mat()
                                 Utils.bitmapToMat(bitmap, rgba)
                                 Imgproc.cvtColor(rgba, gray, Imgproc.COLOR_RGBA2GRAY)
-                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height, keyboardSize)
+                                val frameLayoutVersion = keyboardLayoutVersion
+                                val res = arucoHomography.detectAndUpdate(gray, bitmap.width, bitmap.height)
                                 rgba.release()
                                 gray.release()
                                 val updatedCorners = if (res.updated) arucoHomography.corners else null
-                                keyboardMapper.cameraTiltDeg = res.estimatedTiltDeg
+                                synchronized(mapperLock) {
+                                    if (frameLayoutVersion == keyboardLayoutVersion) {
+                                        keyboardMapper.cameraTiltDeg = res.estimatedTiltDeg
+                                    }
+                                }
                                 runOnUiThread {
+                                    if (frameLayoutVersion != keyboardLayoutVersion) return@runOnUiThread
                                     visibleMarkerIds = res.visibleMarkerIds
                                     linesLocked = res.linesLocked
                                     cameraTiltDeg = res.estimatedTiltDeg
@@ -1047,7 +1053,10 @@ class MainActivity : ComponentActivity() {
         if ((size != 61 && size != 88) || size == keyboardSize) return
         synchronized(mapperLock) {
             for (event in keyboardMapper.switchKeyboardSize(size)) {
-                if (event is NoteEvent.NoteOff) audioEngine.noteOff(event.midi)
+                if (event is NoteEvent.NoteOff) {
+                    audioEngine.noteOff(event.midi)
+                    partnerStream.sendNoteOff(event.midi)
+                }
             }
             if (sustainEnabled) {
                 audioEngine.setSustain(false)
@@ -1057,6 +1066,9 @@ class MainActivity : ComponentActivity() {
             partnerStream.sendAllNotesOff()
             if (sustainEnabled) partnerStream.sendSustain(true)
             activeMidiMirror.clear()
+            arucoHomography.updateKeyboardSize(size)
+            cameraTiltDeg = arucoHomography.estimatedTiltDeg
+            keyboardMapper.cameraTiltDeg = cameraTiltDeg
             keyboardLayoutVersion++
             keyboardSize = size
         }

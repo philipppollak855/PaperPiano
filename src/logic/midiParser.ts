@@ -320,6 +320,30 @@ export function parseMidiFile(buffer: ArrayBuffer, fallbackTitle = 'Unbenanntes 
   };
 }
 
+export function finalizeRecordedNotes(
+  notes: ScheduledNoteEvent[],
+  held: Map<number, { startMs: number; velocity: number }>,
+  endMs: number,
+  pitches: Iterable<number> = held.keys(),
+  minDurationMs = 60,
+): boolean {
+  const previousCount = notes.length;
+  for (const midi of pitches) {
+    const started = held.get(midi);
+    if (!started) continue;
+    held.delete(midi);
+    notes.push({
+      id: notes.length + 1,
+      midi,
+      startMs: started.startMs,
+      durationMs: Math.max(minDurationMs, endMs - started.startMs),
+      velocity: started.velocity,
+      hand: midi < 60 ? 'left' : 'right',
+    });
+  }
+  return notes.length !== previousCount;
+}
+
 export function enhanceMidiDynamics(notes: ScheduledNoteEvent[], bpm = 120): ScheduledNoteEvent[] {
   if (notes.length < 4) return notes;
   let low = 1;

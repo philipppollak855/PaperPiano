@@ -132,6 +132,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         pendingFlipFrames = 0
     }
 
+    @Synchronized
     fun updateManualCorners(newCorners: List<Point2f>) {
         if (newCorners.size != 4 || isLocked) return
         corners = newCorners
@@ -139,14 +140,19 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         recomputeFromCorners(newCorners)
     }
 
-    fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int, keyboardSize: Int): ArucoUpdateResult {
+    @Synchronized
+    fun updateKeyboardSize(size: Int) {
+        if (size == profileKeyboardSize) return
+        profileKeyboardSize = size
+        smoothKeyShiftU = 0f
+        smoothKeyScaleU = 1f
+        estimatedTiltDeg = estimateCameraTiltDeg(corners)
+    }
+
+    @Synchronized
+    fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
             return ArucoUpdateResult(false, emptySet(), 0, linesLocked)
-        }
-        if (keyboardSize != profileKeyboardSize) {
-            smoothKeyShiftU = 0f
-            smoothKeyScaleU = 1f
-            profileKeyboardSize = keyboardSize
         }
 
         val detectedCorners = ArrayList<Mat>()

@@ -43,6 +43,7 @@ import {
   BUILTIN_MIDI_SONGS,
   encodeMidiFile,
   evaluateLearningStep,
+  finalizeRecordedNotes,
   parseMidiFile,
   prepareMidiPlayback,
   type BuiltinSongSpec,
@@ -1464,33 +1465,25 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         emitKeyBurst(msg.midi, msg.velocity, hand, false);
         onPlayNote(msg.midi, msg.velocity);
         ensureLoopRunning();
-      } else if (msg.type === 'noteOff') {
+      } else if (msg.type === 'noteOff' || msg.type === 'allNotesOff') {
         if (isRecordingRef.current) {
-          const started = recHeldRef.current.get(msg.midi);
-          if (started) {
-            recHeldRef.current.delete(msg.midi);
-            const endMs = Math.max(started.startMs + 60, Math.round(now - recStartPerfRef.current));
-            recNotesRef.current.push({
-              id: recNotesRef.current.length + 1,
-              midi: msg.midi,
-              startMs: started.startMs,
-              durationMs: endMs - started.startMs,
-              velocity: started.velocity,
-              hand: msg.midi < 60 ? 'left' : 'right',
-            });
+          const pitches = msg.type === 'noteOff' ? [msg.midi] : undefined;
+          const endMs = Math.round(now - recStartPerfRef.current);
+          if (finalizeRecordedNotes(recNotesRef.current, recHeldRef.current, endMs, pitches)) {
             setRecordingNoteCount(recNotesRef.current.length);
           }
         }
 
-        const existing = liveHeldNotesRef.current.get(msg.midi);
-        if (existing) {
-          existing.endMs = now;
-          liveHeldNotesRef.current.delete(msg.midi);
+        if (msg.type === 'allNotesOff') {
+          releaseAllLiveNotes();
+        } else {
+          const existing = liveHeldNotesRef.current.get(msg.midi);
+          if (existing) {
+            existing.endMs = now;
+            liveHeldNotesRef.current.delete(msg.midi);
+          }
+          onStopNote(msg.midi);
         }
-        onStopNote(msg.midi);
-        ensureLoopRunning();
-      } else if (msg.type === 'allNotesOff') {
-        releaseAllLiveNotes();
         ensureLoopRunning();
       } else if (msg.type === 'sustain') {
         onSetRemoteSustain(msg.enabled);
@@ -1742,17 +1735,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     isRecordingRef.current = false;
     setIsRecording(false);
     const endRelMs = Math.max(200, Math.round(performance.now() - recStartPerfRef.current));
-    for (const [midi, started] of recHeldRef.current.entries()) {
-      recNotesRef.current.push({
-        id: recNotesRef.current.length + 1,
-        midi,
-        startMs: started.startMs,
-        durationMs: Math.max(80, endRelMs - started.startMs),
-        velocity: started.velocity,
-        hand: midi < 60 ? 'left' : 'right',
-      });
-    }
-    recHeldRef.current.clear();
+    finalizeRecordedNotes(recNotesRef.current, recHeldRef.current, endRelMs, undefined, 80);
 
     if (recNotesRef.current.length === 0) {
       return;
@@ -2881,6 +2864,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         relayStatus={relayStatus}
         pairingCode={pairingCodeInput}
         calibState={remoteCalibState}
+        keyboardSize={localKeyboardSize}
         onSendCommand={handleSendRemoteCommand}
         onOpenPairing={() => setPairingPanelOpen(true)}
         onClose={() => setRemoteCalibOpen(false)}

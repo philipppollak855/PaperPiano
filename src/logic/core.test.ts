@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { computeVoiceDynamics, DYNAMICS_PROFILES } from '../audio/WebSoundFontEngine';
+import { RemoteCalibrationModal, type RemoteCalibrationModalProps } from '../components/RemoteCalibrationModal';
 import {
   KEYBOARD_61,
   WHITE_KEYS_61,
@@ -57,9 +60,57 @@ import {
   encodeMidiFile,
   enhanceMidiDynamics,
   evaluateLearningStep,
+  finalizeRecordedNotes,
   parseMidiFile,
   prepareMidiPlayback,
 } from './midiParser';
+
+test('remote calibration grid prefers the phone layout and falls back to local or default size', () => {
+  const envelope = parseRelayEnvelope(JSON.stringify({
+    type: 'calibState',
+    corners: [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]],
+    keyboardSize: 88,
+  }), 'pc');
+  assert.ok(envelope?.kind === 'calibState');
+  const renderGrid = (calibState: RemoteCalibrationModalProps['calibState'], keyboardSize?: 61 | 88) =>
+    renderToStaticMarkup(createElement(RemoteCalibrationModal, {
+      open: true,
+      relayStatus: 'connected',
+      pairingCode: '12345',
+      calibState,
+      keyboardSize,
+      onSendCommand: () => {},
+      onOpenPairing: () => {},
+      onClose: () => {},
+    }));
+  for (const [markup, white, black] of [
+    [renderGrid(envelope.payload, 61), 52, 36],
+    [renderGrid(null, 88), 52, 36],
+    [renderGrid(null), 36, 25],
+  ] as const) {
+    assert.equal(markup.split('fill="rgba(255,255,255,0.13)"').length - 1, white);
+    assert.equal(markup.split('fill="rgba(9,12,18,0.68)"').length - 1, black);
+  }
+});
+
+test('recording closes remaining held notes at all-notes-off without duplicating prior releases', () => {
+  const notes: ReturnType<typeof parseMidiFile>['notes'] = [];
+  const held = new Map([
+    [21, { startMs: 100, velocity: 0.4 }],
+    [60, { startMs: 150, velocity: 0.6 }],
+    [108, { startMs: 390, velocity: 0.8 }],
+  ]);
+  assert.equal(finalizeRecordedNotes(notes, held, 300, [99]), false);
+  assert.equal(finalizeRecordedNotes(notes, held, 300, [60]), true);
+  assert.equal(finalizeRecordedNotes(notes, held, 400), true);
+  assert.deepEqual(notes, [
+    { id: 1, midi: 60, startMs: 150, durationMs: 150, velocity: 0.6, hand: 'right' },
+    { id: 2, midi: 21, startMs: 100, durationMs: 300, velocity: 0.4, hand: 'left' },
+    { id: 3, midi: 108, startMs: 390, durationMs: 60, velocity: 0.8, hand: 'right' },
+  ]);
+  assert.equal(held.size, 0);
+  assert.equal(finalizeRecordedNotes(notes, held, 500), false);
+});
 
 test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and handles handshake envelopes', () => {
   const code = generatePairingCode();
