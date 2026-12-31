@@ -1,4 +1,4 @@
-import { WHITE_KEY_COUNT } from './keyboardGeometry';
+import { getKeyboardSpec, type KeyboardSize } from './keyboardGeometry';
 
 export type PaperFormat = 'A4' | 'A3';
 
@@ -29,6 +29,8 @@ export interface PrintTile {
 }
 
 export interface PrintLayoutSpec {
+  keyboardSize: KeyboardSize;
+  whiteKeyCount: number;
   keyboardLengthMm: number;
   whiteKeyWidthMm: number;
   keyboardHeightMm: number;
@@ -49,17 +51,28 @@ export const KEYBOARD_LENGTH_PRESETS: readonly { label: string; mm: number; note
   { label: 'Original-Flügel 1:1', mm: 846, note: '23.5 mm/Taste · 4× A4' },
 ];
 
+const KEYBOARD_LENGTH_PRESETS_88: typeof KEYBOARD_LENGTH_PRESETS = [
+  { label: 'A3-Einzelblatt', mm: 348, note: '6.7 mm/Taste · 1× A3' },
+  { label: 'Tisch-Kompakt', mm: 850, note: '16.3 mm/Taste · 4× A4' },
+  { label: 'Original-Flügel 1:1', mm: 1222, note: '23.5 mm/Taste · 5× A4' },
+];
+
+export function getKeyboardLengthPresets(size: KeyboardSize): typeof KEYBOARD_LENGTH_PRESETS {
+  return size === 88 ? KEYBOARD_LENGTH_PRESETS_88 : KEYBOARD_LENGTH_PRESETS;
+}
+
 export const MIN_KEYBOARD_LENGTH_MM = 200;
-export const MAX_KEYBOARD_LENGTH_MM = 1200;
+export const MAX_KEYBOARD_LENGTH_MM = 1500;
 
 /**
  * Computes exact 1:1 millimeter layout geometry and multi-page A4/A3 poster tiles
- * for any user-specified 61-key keyboard length in millimeters.
+ * for a user-specified keyboard length in millimeters.
  */
 export function computePrintLayout(
   rawLengthMm: number,
   paperFormat: PaperFormat = 'A4',
-  overlapMm = 12
+  overlapMm = 12,
+  keyboardSize: KeyboardSize = 61
 ): PrintLayoutSpec {
   const safeInput = Number.isFinite(rawLengthMm) ? rawLengthMm : 348;
   const keyboardLengthMm = Math.round(
@@ -67,7 +80,8 @@ export function computePrintLayout(
   );
 
   const paper = PAPER_SPECS[paperFormat];
-  const whiteKeyWidthMm = keyboardLengthMm / WHITE_KEY_COUNT;
+  const { whiteKeyCount } = getKeyboardSpec(keyboardSize);
+  const whiteKeyWidthMm = keyboardLengthMm / whiteKeyCount;
 
   // Real grand piano white key length is ~150 mm at 23.5 mm key width (ratio ~6.38).
   // Clamp gracefully so compact A3 prints remain easy to press and fit vertically on A4/A3.
@@ -78,15 +92,15 @@ export function computePrintLayout(
   const headerBandMm = 18;
   const footerBandMm = 18;
   const sideMarginMm = markerSizeMm + 7;
+  const kbY = headerBandMm + 4;
 
   // Ensure total height fits comfortably inside one landscape paper height
   const keyboardHeightMm = Math.min(
     rawKbHeight,
-    Math.max(90, maxUsableHeight - headerBandMm - footerBandMm)
+    Math.max(90, maxUsableHeight - kbY - footerBandMm)
   );
 
   const kbX = sideMarginMm;
-  const kbY = headerBandMm + 4;
   const totalWidthMm = Math.round(keyboardLengthMm + sideMarginMm * 2);
   const totalHeightMm = Math.round(kbY + keyboardHeightMm + footerBandMm);
 
@@ -94,7 +108,7 @@ export function computePrintLayout(
   const stepW = Math.max(40, printableW - overlapMm);
 
   const tiles: PrintTile[] = [];
-  if (totalWidthMm <= printableW + 1) {
+  if (totalWidthMm <= printableW) {
     tiles.push({
       index: 0,
       total: 1,
@@ -118,6 +132,8 @@ export function computePrintLayout(
   }
 
   return {
+    keyboardSize,
+    whiteKeyCount,
     keyboardLengthMm,
     whiteKeyWidthMm,
     keyboardHeightMm,
@@ -149,7 +165,7 @@ export function buildTiledPageSvg(
   tile: PrintTile,
   innerContentMarkup: string
 ): string {
-  const { paper, totalHeightMm, overlapMm, keyboardLengthMm } = layout;
+  const { paper, totalHeightMm, overlapMm, keyboardLengthMm, keyboardSize } = layout;
   const printableW = paper.widthMm - paper.marginMm * 2;
   const offsetX = Number((paper.marginMm + Math.max(0, (printableW - tile.sliceWidthMm) / 2)).toFixed(2));
   const offsetY = Number(Math.max(paper.marginMm, (paper.heightMm - totalHeightMm) / 2).toFixed(2));
@@ -178,8 +194,8 @@ export function buildTiledPageSvg(
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="${paper.widthMm}mm" height="${paper.heightMm}mm" viewBox="0 0 ${paper.widthMm} ${paper.heightMm}">
   <rect x="0" y="0" width="${paper.widthMm}" height="${paper.heightMm}" fill="#FFFFFF" />
-  <text x="${paper.marginMm}" y="7" font-size="4.2" font-weight="700" font-family="sans-serif" fill="#0F172A">PaperPiano CV · Seite ${tile.index + 1} von ${tile.total} · ${paper.format} Querformat (100 % Maßstab)</text>
-  <text x="${paper.widthMm - paper.marginMm}" y="7" text-anchor="end" font-size="3.8" font-family="monospace" fill="#475569">Klaviatur ${keyboardLengthMm} mm · Ausschnitt ${Math.round(tile.xOffsetMm)}–${Math.round(tile.xOffsetMm + tile.sliceWidthMm)} mm</text>
+  <text x="${paper.marginMm}" y="7" font-size="4.2" font-weight="700" font-family="sans-serif" fill="#0F172A">PaperPiano CV · ${keyboardSize} Tasten · Seite ${tile.index + 1} von ${tile.total} · ${paper.format} Querformat (100 % Maßstab)</text>
+  <text x="${paper.widthMm - paper.marginMm}" y="12" text-anchor="end" font-size="3.8" font-family="monospace" fill="#475569">Klaviatur ${keyboardLengthMm} mm · Ausschnitt ${Math.round(tile.xOffsetMm)}–${Math.round(tile.xOffsetMm + tile.sliceWidthMm)} mm</text>
   <defs>
     <clipPath id="${clipId}">
       <rect x="0" y="0" width="${sliceW}" height="${totalHeightMm}" />
@@ -221,11 +237,10 @@ export function buildAllTileSvgFiles(
   return layout.tiles.map((tile) => ({
     fileName:
       tile.total === 1
-        ? `PaperPiano-61Tasten-${layout.keyboardLengthMm}mm-${layout.paper.format}.svg`
-        : `PaperPiano-61Tasten-${layout.keyboardLengthMm}mm-${layout.paper.format}-Seite-${tile.index + 1}-von-${tile.total}.svg`,
+        ? `PaperPiano-${layout.keyboardSize}Tasten-${layout.keyboardLengthMm}mm-${layout.paper.format}.svg`
+        : `PaperPiano-${layout.keyboardSize}Tasten-${layout.keyboardLengthMm}mm-${layout.paper.format}-Seite-${tile.index + 1}-von-${tile.total}.svg`,
     tileIndex: tile.index,
     totalTiles: tile.total,
     svgContent: buildTiledPageSvg(layout, tile, innerContentMarkup),
   }));
 }
-

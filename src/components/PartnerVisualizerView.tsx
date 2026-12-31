@@ -33,26 +33,39 @@ import {
   type StoredMidiMeta,
 } from '../audio/midiStorage';
 import {
-  BLACK_KEYS_61,
-  WHITE_KEYS_61,
   formatActiveNotes,
+  getKeyboardSpec,
+  hitTestKeyboard,
   midiToNoteName,
+  type KeyboardSize,
 } from '../logic/keyboardGeometry';
 import {
   BUILTIN_MIDI_SONGS,
   encodeMidiFile,
   evaluateLearningStep,
   parseMidiFile,
+  prepareMidiPlayback,
   type BuiltinSongSpec,
   type ParsedMidiSong,
   type PracticeHandFilter,
 } from '../logic/midiParser';
 import {
+  EFFECT_INTENSITY_MAX,
+  EFFECT_INTENSITY_MIN,
+  VISUALIZER_EFFECTS,
+  VISUALIZER_NOTE_STYLES,
   VISUALIZER_THEMES,
+  advanceStageParticle,
   computeFallingNoteRectY,
+  createStageBurst,
+  filterVisualizerThemes,
+  getNoteColors,
   type LiveRibbonNote,
   type PartnerMessage,
   type ScheduledNoteEvent,
+  type StageParticle,
+  type VisualizerEffectId,
+  type VisualizerNoteStyle,
   type VisualizerThemeId,
 } from '../logic/partnerVisualizer';
 import {
@@ -67,6 +80,10 @@ import { RemoteCalibrationModal } from './RemoteCalibrationModal';
 import { MidiLibraryModal } from './MidiLibraryModal';
 
 export interface PartnerVisualizerViewProps {
+  keyboardSize: KeyboardSize;
+  dynamicsControl: React.ReactNode;
+  midiExpression: boolean;
+  onToggleMidiExpression: () => void;
   presets: InstrumentPreset[];
   selectedPresetId: string;
   onSelectPreset: (id: string) => void;
@@ -133,13 +150,14 @@ interface MistPuff {
   tint: string;
 }
 
-function getKeyRects(canvasWidth: number): {
+function getKeyRects(canvasWidth: number, keyboardSize: KeyboardSize): {
   whiteRects: KeyRect[];
   blackRects: KeyRect[];
   byMidi: Map<number, KeyRect>;
 } {
   const byMidi = new Map<number, KeyRect>();
-  const whiteRects: KeyRect[] = WHITE_KEYS_61.map((k) => {
+  const { whiteKeys, blackKeys } = getKeyboardSpec(keyboardSize);
+  const whiteRects: KeyRect[] = whiteKeys.map((k) => {
     const r: KeyRect = {
       midi: k.midi,
       x: k.u0 * canvasWidth,
@@ -150,7 +168,7 @@ function getKeyRects(canvasWidth: number): {
     return r;
   });
 
-  const blackRects: KeyRect[] = BLACK_KEYS_61.map((k) => {
+  const blackRects: KeyRect[] = blackKeys.map((k) => {
     const r: KeyRect = {
       midi: k.midi,
       x: k.u0 * canvasWidth,
@@ -190,6 +208,105 @@ function drawRoundedBar(
  * Deterministic PRNG for building an ultra-lush initial curl-noise stardust showcase frame
  * without burning background CPU when paused.
  */
+function drawNoteBar(
+  ctx: CanvasRenderingContext2D, style: VisualizerNoteStyle, x: number, y: number,
+  width: number, height: number, primary: string, edge: string, alpha: number, striking: boolean
+) {
+  const radius = style === 'flat-minimal' ? 1 : Math.min(5, width * 0.35);
+  ctx.save();
+  drawRoundedBar(ctx, x, y, width, height, radius);
+  ctx.globalAlpha = alpha;
+  if (style === 'glossy' || style === 'glass') {
+    const sheen = ctx.createLinearGradient(x, y, x + width, y);
+    sheen.addColorStop(0, edge);
+    sheen.addColorStop(0.33, primary);
+    sheen.addColorStop(1, style === 'glass' || striking ? edge : primary);
+    ctx.fillStyle = sheen;
+    ctx.globalAlpha = alpha * (style === 'glass' ? 0.45 : 1);
+    ctx.fill();
+  } else if (style === 'flat-minimal') {
+    ctx.fillStyle = primary;
+    ctx.fill();
+  }
+  if (style !== 'flat-minimal') {
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = style === 'neon-outline' ? primary : edge;
+    ctx.lineWidth = style === 'neon-outline' ? 2 : 1;
+    if (style === 'neon-outline') {
+      ctx.shadowColor = primary;
+      ctx.shadowBlur = 8;
+    }
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawStageParticle(ctx: CanvasRenderingContext2D, particle: StageParticle) {
+  const { effect, x, y, size, age, lifetime, tint, phase, vx, vy } = particle;
+  if (age < 0) return;
+  const progress = age / lifetime;
+  const fade = Math.max(0, 1 - progress);
+  ctx.save();
+  ctx.globalAlpha = fade;
+  ctx.fillStyle = tint;
+  ctx.strokeStyle = tint;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  switch (effect) {
+    case 'fireworks':
+      ctx.lineWidth = size * fade;
+      ctx.moveTo(x - vx * 3, y - vy * 3);
+      ctx.lineTo(x, y);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(x, y, size * 0.6, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case 'smoke':
+    case 'flames': {
+      const smoke = effect === 'smoke';
+      const radius = size * (smoke ? 1 + progress * 2.4 : 1 - progress * 0.68);
+      ctx.globalAlpha *= smoke ? 0.32 * Math.min(1, progress * 9 + 0.15) : 0.72 + Math.sin(age * 0.8 + phase) * 0.25;
+      ctx.translate(x, y);
+      ctx.scale(1, smoke ? 0.8 : 1.55);
+      const haze = ctx.createRadialGradient(0, 0, 0, 0, 0, radius);
+      haze.addColorStop(0, smoke ? tint : '#FBBF24');
+      if (!smoke) haze.addColorStop(0.45, '#F97316');
+      haze.addColorStop(1, 'transparent');
+      ctx.fillStyle = haze;
+      ctx.fillRect(-radius, -radius, radius * 2, radius * 2);
+      break;
+    }
+    case 'ripples': {
+      const radius = size * (0.3 + 4 * progress);
+      ctx.lineWidth = 1.8 * fade;
+      ctx.ellipse(x, y, radius, radius * 0.56, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      break;
+    }
+    case 'petals':
+      ctx.translate(x, y);
+      ctx.rotate(phase + age * 0.09);
+      ctx.ellipse(0, 0, size * Math.max(0.18, Math.abs(Math.sin(age * 0.14 + phase))), size * 0.45, 0, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case 'beams': {
+      const length = size * (2 + 9 * Math.min(1, progress * 4));
+      const beam = ctx.createLinearGradient(x, y, x, y - length);
+      beam.addColorStop(0, tint);
+      beam.addColorStop(1, 'transparent');
+      ctx.fillStyle = beam;
+      ctx.moveTo(x - size * 0.24, y);
+      ctx.lineTo(x - size, y - length);
+      ctx.lineTo(x + size, y - length);
+      ctx.lineTo(x + size * 0.24, y);
+      ctx.fill();
+      break;
+    }
+  }
+  ctx.restore();
+}
+
 function mulberry32(seed: number): () => number {
   let a = seed >>> 0;
   return () => {
@@ -295,10 +412,11 @@ function stepFluidParticles(
 function buildInitialShowcaseFx(
   canvasWidth: number,
   strikeY: number,
-  themeId: VisualizerThemeId
+  themeId: VisualizerThemeId,
+  keyboardSize: KeyboardSize
 ): { stardust: StardustParticle[]; streaks: LightStreak[]; mists: MistPuff[] } {
   const theme = VISUALIZER_THEMES[themeId];
-  const { byMidi } = getKeyRects(canvasWidth);
+  const { byMidi } = getKeyRects(canvasWidth, keyboardSize);
   const rand = mulberry32(42911);
 
   // Representative active & recently struck keys across the concert stage
@@ -377,6 +495,10 @@ function buildInitialShowcaseFx(
 }
 
 export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
+  keyboardSize,
+  dynamicsControl,
+  midiExpression,
+  onToggleMidiExpression,
   presets,
   selectedPresetId,
   onSelectPreset,
@@ -430,6 +552,9 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   } | null>(null);
 
   const [themeId, setThemeId] = useState<VisualizerThemeId>('sapphire-gold');
+  const [effect, setEffect] = useState<VisualizerEffectId>('sparks');
+  const [noteStyle, setNoteStyle] = useState<VisualizerNoteStyle>('glossy');
+  const [effectIntensity, setEffectIntensity] = useState(1);
   const [demoPlaying, setDemoPlaying] = useState<boolean>(false);
   const [cinemaMode, setCinemaMode] = useState<boolean>(false);
   const [pairingPanelOpen, setPairingPanelOpen] = useState<boolean>(false);
@@ -457,8 +582,12 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const sizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 640 });
 
   // Playback, learning & fluid FX refs (zero React re-renders during 60 FPS animation)
-  const activeSongRef = useRef<ParsedMidiSong>(activeSong);
-  activeSongRef.current = activeSong;
+  const playbackSong = useMemo(
+    () => prepareMidiPlayback(activeSong, keyboardSize, midiExpression),
+    [activeSong, keyboardSize, midiExpression]
+  );
+  const activeSongRef = useRef(playbackSong);
+  activeSongRef.current = playbackSong;
   const modeRef = useRef<VisualizerMode>(mode);
   modeRef.current = mode;
   const playbackModeRef = useRef<SongPlaybackMode>(playbackMode);
@@ -479,6 +608,10 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   loopBRef.current = loopB;
   const themeRef = useRef<VisualizerThemeId>(themeId);
   themeRef.current = themeId;
+  const keyboardSizeRef = useRef(keyboardSize);
+  keyboardSizeRef.current = keyboardSize;
+  const visualSettingsRef = useRef({ effect, noteStyle, effectIntensity, midiExpression });
+  visualSettingsRef.current = { effect, noteStyle, effectIntensity, midiExpression };
   const demoPlayingRef = useRef<boolean>(demoPlaying);
   demoPlayingRef.current = demoPlaying;
   const pcAudioRef = useRef<boolean>(pcAudioEnabled);
@@ -488,7 +621,11 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
   const playheadMsRef = useRef<number>(INITIAL_SHOWCASE_MS);
   const lastFrameTimeRef = useRef<number>(0);
-  const activeDemoNoteIdsRef = useRef<Set<number>>(new Set());
+  const activeDemoNotesRef = useRef(new Map<number, number>());
+  const stopSongAudio = useCallback(() => {
+    for (const midi of new Set(activeDemoNotesRef.current.values())) onStopNote(midi);
+    activeDemoNotesRef.current.clear();
+  }, [onStopNote]);
   const completedLearnNoteIdsRef = useRef<Set<number>>(new Set());
   const waitingNoteIdsRef = useRef<ScheduledNoteEvent[]>([]);
   const lastUiSyncRef = useRef<number>(0);
@@ -499,6 +636,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
   const stardustRef = useRef<StardustParticle[]>([]);
   const streaksRef = useRef<LightStreak[]>([]);
   const mistsRef = useRef<MistPuff[]>([]);
+  const stageParticlesRef = useRef<StageParticle[]>([]);
   const pointerKeyRef = useRef<Map<number, number>>(new Map());
   const rafIdRef = useRef<number>(0);
   const relayRef = useRef<PartnerWssRelayClient | null>(null);
@@ -536,17 +674,26 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       const { width, height } = sizeRef.current;
       const kbHeight = Math.max(104, Math.min(154, Math.round(height * 0.22)));
       const strikeY = height - kbHeight;
-      const { byMidi } = getKeyRects(width);
+      const { byMidi } = getKeyRects(width, keyboardSizeRef.current);
       const rect = byMidi.get(midi);
       if (!rect) return;
 
       const theme = VISUALIZER_THEMES[themeRef.current];
-      const tint = hand === 'left' ? theme.sparkTintLeft : theme.sparkTintRight;
+      const { effect, effectIntensity } = visualSettingsRef.current;
+      const tint = theme.id === 'rainbow-prism' ? getNoteColors(theme, midi, hand).primary
+        : hand === 'left' ? theme.sparkTintLeft : theme.sparkTintRight;
       const cx = rect.x + rect.w / 2;
+      if (effect !== 'sparks') {
+        if (!isSustainedTick && effect !== 'none') {
+          stageParticlesRef.current.push(...createStageBurst(effect, cx, strikeY - 4, tint, velocity, effectIntensity));
+          if (stageParticlesRef.current.length > 420) stageParticlesRef.current.splice(0, stageParticlesRef.current.length - 420);
+        }
+        return;
+      }
       const baseSeed = (midi % 17) * 0.77 + (emitTickRef.current % 50) * 0.015;
 
       // 1. Curl-noise stardust filament particles
-      const dustCount = isSustainedTick ? 2 : Math.round(14 + velocity * 14);
+      const dustCount = Math.max(1, Math.round((isSustainedTick ? 1 + velocity * 2 : 6 + velocity * 22) * effectIntensity));
       for (let i = 0; i < dustCount; i++) {
         if (stardustRef.current.length >= 420) {
           stardustRef.current.shift();
@@ -566,7 +713,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
       if (!isSustainedTick) {
         // 2. Crisp diagonal velocity light-streaks shooting off impact
-        const streakCount = Math.round(2 + velocity * 3);
+        const streakCount = Math.round((2 + velocity * 3) * effectIntensity);
         for (let i = 0; i < streakCount; i++) {
           if (streaksRef.current.length >= 36) streaksRef.current.shift();
           const angle = -Math.PI / 2 + (Math.random() - 0.5) * 1.1;
@@ -623,15 +770,16 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       if (w < 40 || h < 40) return;
 
       const theme = VISUALIZER_THEMES[themeRef.current];
+      const { effect, noteStyle, effectIntensity } = visualSettingsRef.current;
       const kbHeight = Math.max(104, Math.min(154, Math.round(h * 0.22)));
       const strikeY = h - kbHeight;
-      const { whiteRects, blackRects, byMidi } = getKeyRects(w);
+      const { whiteRects, blackRects, byMidi } = getKeyRects(w, keyboardSizeRef.current);
 
       // 1. Pitch-black velvet concert hall void
       const bgGrad = ctx.createLinearGradient(0, 0, 0, strikeY);
       bgGrad.addColorStop(0, theme.bgTop);
       bgGrad.addColorStop(0.82, theme.bgBottom);
-      bgGrad.addColorStop(1, '#070B14');
+      bgGrad.addColorStop(1, theme.bgBottom);
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, w, h);
 
@@ -639,7 +787,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       ctx.save();
       for (const wk of whiteRects) {
         if (wk.midi % 12 === 0) {
-          ctx.strokeStyle = 'rgba(255, 255, 255, 0.055)';
+          ctx.strokeStyle = theme.isLight ? 'rgba(42, 35, 61, 0.16)' : 'rgba(255, 255, 255, 0.065)';
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.moveTo(Math.round(wk.x) + 0.5, 0);
@@ -650,6 +798,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       ctx.restore();
 
       const activeKeyHands = new Map<number, 'left' | 'right'>();
+      const strikeVelocities = new Map<number, number>();
       const upcomingGuideHands = new Map<number, { hand: 'left' | 'right'; proximity: number }>();
       const waitingGuideHands = new Map<number, 'left' | 'right'>();
 
@@ -661,7 +810,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         const handFilter = practiceHandRef.current;
         const showLights = lightKeysRef.current;
         const loopDur = song.durationMs;
-        const currentlyAudibleIds = new Set<number>();
+        const currentlyAudible = new Map<number, ScheduledNoteEvent>();
 
         const autoStopActive = autoStopRef.current;
 
@@ -718,11 +867,10 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
               autoStopActive &&
               waitingNoteIdsRef.current.some((w) => w.id === note.id);
 
-            const primary = note.hand === 'left' ? theme.leftPrimary : theme.rightPrimary;
-            const edge = note.hand === 'left' ? theme.leftEdge : theme.rightEdge;
-            const inset = rect.isBlack ? 1.5 : 3;
+            const { primary, edge } = getNoteColors(theme, note.midi, note.hand);
+            const inset = Math.min(rect.isBlack ? 1.5 : 3, rect.w * 0.18);
             const bx = rect.x + inset;
-            const bw = Math.max(5, rect.w - inset * 2);
+            const bw = rect.w - inset * 2;
             const bh = Math.max(8, proj.yBottom - proj.yTop);
 
             if (proj.isStriking) {
@@ -735,53 +883,22 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
               if (!waitingBlocksThisSound && (pMode === 'playback' || !isPracticedHand || completedLearnNoteIdsRef.current.has(note.id))) {
                 activeKeyHands.set(note.midi, note.hand);
+                strikeVelocities.set(note.midi, Math.max(strikeVelocities.get(note.midi) ?? 0, note.velocity));
               }
               if (offset === 0 && shouldAutoSound) {
-                currentlyAudibleIds.add(note.id);
+                currentlyAudible.set(note.id, note);
               }
             }
 
             ctx.save();
-            const barGrad = ctx.createLinearGradient(bx, proj.yTop, bx, proj.yBottom);
-            if (isWaitingThis) {
-              barGrad.addColorStop(0, '#10B981');
-              barGrad.addColorStop(0.7, '#6EE7B7');
-              barGrad.addColorStop(1, '#FFFFFF');
-            } else if (proj.isStriking) {
-              barGrad.addColorStop(0, primary);
-              barGrad.addColorStop(0.75, edge);
-              barGrad.addColorStop(1, '#FFFFFF');
-            } else {
-              barGrad.addColorStop(0, primary);
-              barGrad.addColorStop(1, primary);
-            }
-
-            ctx.globalAlpha = isWaitingThis
-              ? 0.98
-              : !isPracticedHand
-              ? 0.36
-              : proj.isStriking
-              ? 0.94
-              : 0.82;
-            ctx.fillStyle = barGrad;
-            drawRoundedBar(ctx, bx, proj.yTop, bw, bh, Math.min(5, bw * 0.35));
-            ctx.fill();
-
-            ctx.globalAlpha = isWaitingThis ? 0.95 : proj.isStriking ? 0.78 : 0.42;
-            ctx.strokeStyle = isWaitingThis ? '#A7F3D0' : edge;
-            ctx.lineWidth = isWaitingThis ? 1.8 : 1;
-            drawRoundedBar(ctx, bx + 0.5, proj.yTop + 0.5, bw - 1, bh - 1, Math.min(5, bw * 0.35));
-            ctx.stroke();
-
-            ctx.globalAlpha = proj.isStriking ? 0.35 : 0.16;
-            ctx.fillStyle = '#FFFFFF';
-            drawRoundedBar(ctx, bx + 1.5, proj.yTop + 2, Math.max(1.5, bw * 0.2), Math.max(2, bh - 4), 2);
-            ctx.fill();
+            const alpha = isWaitingThis || proj.isStriking ? 0.98 : isPracticedHand ? 0.85 : 0.36;
+            drawNoteBar(ctx, noteStyle, bx, proj.yTop, bw, bh,
+              isWaitingThis ? '#059669' : primary, isWaitingThis ? '#6EE7B7' : edge, alpha, proj.isStriking);
 
             // Crisp note name label inside falling bar when Leuchttasten is active
             if (showLights && bw >= 16 && bh >= 20 && isPracticedHand) {
               ctx.globalAlpha = 0.95;
-              ctx.fillStyle = '#04070E';
+              ctx.fillStyle = theme.isLight && noteStyle !== 'neon-outline' && noteStyle !== 'glass' ? '#FFFFFF' : theme.isLight ? '#211939' : noteStyle === 'neon-outline' ? edge : '#04070E';
               ctx.font = '700 10px ui-monospace, SFMono-Regular, Menlo, monospace';
               ctx.textAlign = 'center';
               ctx.textBaseline = 'middle';
@@ -794,24 +911,21 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         // Synchronized PC Audio + Continuous Fluid Emission while playing
         if (stepPhysics && demoPlayingRef.current) {
           emitTickRef.current += 1;
-          for (const id of currentlyAudibleIds) {
-            const ev = song.notes.find((n) => n.id === id);
-            if (!ev) continue;
-            if (!activeDemoNoteIdsRef.current.has(id)) {
-              activeDemoNoteIdsRef.current.add(id);
+          for (const [id, midi] of activeDemoNotesRef.current) {
+            if (currentlyAudible.get(id)?.midi !== midi) {
+              activeDemoNotesRef.current.delete(id);
+              if (![...activeDemoNotesRef.current.values()].includes(midi)) onStopNote(midi);
+            }
+          }
+          for (const [id, ev] of currentlyAudible) {
+            if (!activeDemoNotesRef.current.has(id)) {
+              activeDemoNotesRef.current.set(id, ev.midi);
               if (pcAudioRef.current) {
                 onPlayNote(ev.midi, ev.velocity);
               }
               emitKeyBurst(ev.midi, ev.velocity, ev.hand, false);
             } else if (emitTickRef.current % 2 === 0) {
               emitKeyBurst(ev.midi, ev.velocity, ev.hand, true);
-            }
-          }
-          for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-            if (!currentlyAudibleIds.has(prevId)) {
-              const ev = song.notes.find((n) => n.id === prevId);
-              activeDemoNoteIdsRef.current.delete(prevId);
-              if (ev) onStopNote(ev.midi);
             }
           }
         }
@@ -822,9 +936,6 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       const keepRibbons: LiveRibbonNote[] = [];
       const maxHoldMs = sustainRef.current ? 10000 : 5000;
       for (const r of ribbons) {
-        const rect = byMidi.get(r.midi);
-        if (!rect) continue;
-
         const ageStart = Math.max(0, nowMs - r.startMs);
         // Safety guard: auto-close orphaned ribbons if a network noteOff packet was lost
         if (r.endMs === null && ageStart > maxHoldMs) {
@@ -844,8 +955,11 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         if (yBottom < -20) continue;
         keepRibbons.push(r);
 
+        const rect = byMidi.get(r.midi);
+        if (!rect) continue;
         if (r.endMs === null) {
           activeKeyHands.set(r.midi, r.hand);
+          strikeVelocities.set(r.midi, Math.max(strikeVelocities.get(r.midi) ?? 0, r.velocity));
           if (stepPhysics && emitTickRef.current % 2 === 0) {
             emitKeyBurst(r.midi, r.velocity, r.hand, true);
           }
@@ -854,28 +968,12 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         const clampedTop = Math.max(-4, yTop);
         const clampedBottom = Math.min(strikeY, yBottom);
         const bh = Math.max(8, clampedBottom - clampedTop);
-        const primary = r.hand === 'left' ? theme.leftPrimary : theme.rightPrimary;
-        const edge = r.hand === 'left' ? theme.leftEdge : theme.rightEdge;
-        const inset = rect.isBlack ? 1.5 : 3;
+        const { primary, edge } = getNoteColors(theme, r.midi, r.hand);
+        const inset = Math.min(rect.isBlack ? 1.5 : 3, rect.w * 0.18);
         const bx = rect.x + inset;
-        const bw = Math.max(5, rect.w - inset * 2);
-
-        ctx.save();
-        const grad = ctx.createLinearGradient(bx, clampedBottom, bx, clampedTop);
-        grad.addColorStop(0, r.endMs === null ? '#FFFFFF' : edge);
-        grad.addColorStop(0.22, primary);
-        grad.addColorStop(1, primary);
-        ctx.globalAlpha = Math.max(0.22, Math.min(0.92, clampedBottom / strikeY + 0.2));
-        ctx.fillStyle = grad;
-        drawRoundedBar(ctx, bx, clampedTop, bw, bh, Math.min(5, bw * 0.35));
-        ctx.fill();
-
-        ctx.globalAlpha = 0.55;
-        ctx.strokeStyle = edge;
-        ctx.lineWidth = 1;
-        drawRoundedBar(ctx, bx + 0.5, clampedTop + 0.5, bw - 1, bh - 1, Math.min(5, bw * 0.35));
-        ctx.stroke();
-        ctx.restore();
+        const bw = rect.w - inset * 2;
+        drawNoteBar(ctx, noteStyle, bx, clampedTop, bw, bh, primary, edge,
+          Math.max(0.22, Math.min(0.92, clampedBottom / strikeY + 0.2)), r.endMs === null);
       }
       liveRibbonsRef.current = keepRibbons;
 
@@ -891,14 +989,26 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         stardustRef.current = stepped.nextStardust;
         streaksRef.current = stepped.nextStreaks;
         mistsRef.current = stepped.nextMists;
+        stageParticlesRef.current = stageParticlesRef.current.flatMap((particle) => {
+          const next = advanceStageParticle(particle, dtScale);
+          return next ? [next] : [];
+        });
       }
 
       // 5. ADDITIVE CONCERT FX PASS (Rousseau / SeeMusic magic!)
       ctx.save();
-      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalCompositeOperation = theme.isLight ? 'source-over' : 'lighter';
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, w, strikeY);
+      ctx.clip();
+      for (const particle of stageParticlesRef.current) {
+        if (particle.effect === effect) drawStageParticle(ctx, particle);
+      }
+      ctx.restore();
 
       // 5A. Soft volumetric mist/smoke plumes hovering above striking keys
-      for (const m of mistsRef.current) {
+      for (const m of effect === 'sparks' && !theme.isLight ? mistsRef.current : []) {
         ctx.globalAlpha = Math.max(0, Math.min(0.65, m.alpha));
         const d = m.radius * 2;
         ctx.drawImage(mistSoft, m.x - m.radius, m.y - m.radius, d, d);
@@ -906,12 +1016,12 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
       // 5B. High-velocity diagonal light streaks shooting off impact
       ctx.lineCap = 'round';
-      for (const s of streaksRef.current) {
+      for (const s of effect === 'sparks' ? streaksRef.current : []) {
         const mag = Math.hypot(s.vx, s.vy) || 1;
         const dx = (s.vx / mag) * s.length;
         const dy = (s.vy / mag) * s.length;
         const grad = ctx.createLinearGradient(s.x, s.y, s.x - dx, s.y - dy);
-        grad.addColorStop(0, 'rgba(255,255,255,0.95)');
+        grad.addColorStop(0, theme.isLight ? s.tint : 'rgba(255,255,255,0.95)');
         grad.addColorStop(0.45, s.tint);
         grad.addColorStop(1, 'rgba(0,0,0,0)');
         ctx.globalAlpha = Math.max(0, s.alpha);
@@ -924,7 +1034,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       }
 
       // 5C. Swirling Curl-Noise Stardust Wisps (crisp luminous pinpoint embers)
-      for (const p of stardustRef.current) {
+      for (const p of effect === 'sparks' ? stardustRef.current : []) {
         const progress = p.life / p.maxLife;
         const fade = progress < 0.12 ? progress / 0.12 : Math.pow(1 - progress, 1.35);
         const alpha = Math.max(0, Math.min(1, fade * 0.95));
@@ -932,24 +1042,26 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
 
         ctx.globalAlpha = alpha;
         const drawSize = p.size * 3.8;
-        ctx.drawImage(emberWhite, p.x - drawSize / 2, p.y - drawSize / 2, drawSize, drawSize);
+        if (!theme.isLight) ctx.drawImage(emberWhite, p.x - drawSize / 2, p.y - drawSize / 2, drawSize, drawSize);
 
         // Razor-sharp incandescent white pixel center
-        if (p.size > 1.35) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(p.x - 0.65, p.y - 0.65, 1.3, 1.3);
+        if (theme.isLight || p.size > 1.35) {
+          ctx.fillStyle = theme.isLight ? p.tint : '#FFFFFF';
+          const dot = theme.isLight ? p.size : 1.3;
+          ctx.fillRect(p.x - dot / 2, p.y - dot / 2, dot, dot);
         }
       }
 
       // 5D. Incandescent White-Hot Strike Starbursts & Vertical Light Pillars
-      for (const [midi, hand] of activeKeyHands.entries()) {
+      for (const [midi, hand] of effect === 'sparks' ? activeKeyHands : []) {
         const rect = byMidi.get(midi);
         if (!rect) continue;
         const cx = rect.x + rect.w / 2;
         const glow = hand === 'left' ? theme.leftGlow : theme.rightGlow;
 
         // Wide chromatic halo
-        ctx.globalAlpha = 0.82;
+        const strength = 0.22 + 0.78 * (strikeVelocities.get(midi) ?? 0.75);
+        ctx.globalAlpha = Math.min(1, strength * effectIntensity);
         const outer = ctx.createRadialGradient(cx, strikeY - 2, 2, cx, strikeY - 8, 72);
         outer.addColorStop(0, glow);
         outer.addColorStop(0.45, glow.replace('0.72', '0.22').replace('0.85', '0.26'));
@@ -958,19 +1070,19 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         ctx.fillRect(cx - 72, strikeY - 78, 144, 82);
 
         // Vertical incandescent beam shooting up the note bar
-        const pillarH = hand === 'right' ? 88 : 54;
+        const pillarH = (hand === 'right' ? 88 : 54) * strength;
         const pillar = ctx.createLinearGradient(cx, strikeY, cx, strikeY - pillarH);
-        pillar.addColorStop(0, 'rgba(255, 255, 255, 0.92)');
+        pillar.addColorStop(0, theme.isLight ? glow : 'rgba(255, 255, 255, 0.92)');
         pillar.addColorStop(0.35, glow);
         pillar.addColorStop(1, 'rgba(0, 0, 0, 0)');
         ctx.fillStyle = pillar;
         ctx.fillRect(cx - rect.w * 0.52, strikeY - pillarH, rect.w * 1.04, pillarH);
 
         // White-hot diamond core right on the felt contact edge
-        ctx.globalAlpha = 1;
+        ctx.globalAlpha = Math.min(1, strength * effectIntensity);
         const core = ctx.createRadialGradient(cx, strikeY - 2, 0, cx, strikeY - 2, 20);
-        core.addColorStop(0, '#FFFFFF');
-        core.addColorStop(0.38, 'rgba(240, 249, 255, 0.88)');
+        core.addColorStop(0, theme.isLight ? glow : '#FFFFFF');
+        core.addColorStop(0.38, theme.isLight ? 'transparent' : 'rgba(240, 249, 255, 0.88)');
         core.addColorStop(1, 'rgba(0,0,0,0)');
         ctx.fillStyle = core;
         ctx.fillRect(cx - 20, strikeY - 22, 40, 24);
@@ -987,12 +1099,14 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       feltGrad.addColorStop(1, '#1F0406');
       ctx.fillStyle = feltGrad;
       ctx.fillRect(0, strikeY - feltH, w, feltH + 1);
+      ctx.fillStyle = theme.strikeLine;
+      ctx.fillRect(0, strikeY - feltH, w, theme.isLight ? 2 : 1);
 
       // Subtle dark fallboard rim above felt
       ctx.fillStyle = 'rgba(255, 255, 255, 0.08)';
       ctx.fillRect(0, strikeY - feltH - 1, w, 1);
 
-      // 7. Photorealistic 61-Key Concert Grand Keybed + Leuchttasten Illumination
+      // 7. Concert grand keybed and Leuchttasten illumination
       const showLights = lightKeysRef.current;
       const pulse = 0.55 + 0.45 * Math.sin(nowMs * 0.0085);
 
@@ -1250,19 +1364,11 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           if (lA !== null && lB !== null && lB > lA + 300 && nextHead >= lB) {
             playheadMsRef.current = lA;
             completedLearnNoteIdsRef.current.clear();
-            for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-              const ev = song.notes.find((n) => n.id === prevId);
-              if (ev) onStopNote(ev.midi);
-            }
-            activeDemoNoteIdsRef.current.clear();
+            stopSongAudio();
           } else if (nextHead >= song.durationMs) {
             playheadMsRef.current = 0;
             completedLearnNoteIdsRef.current.clear();
-            for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-              const ev = song.notes.find((n) => n.id === prevId);
-              if (ev) onStopNote(ev.midi);
-            }
-            activeDemoNoteIdsRef.current.clear();
+            stopSongAudio();
           } else {
             playheadMsRef.current = nextHead;
           }
@@ -1285,7 +1391,8 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         liveRibbonsRef.current.length > 0 ||
         stardustRef.current.length > 0 ||
         streaksRef.current.length > 0 ||
-        mistsRef.current.length > 0;
+        mistsRef.current.length > 0 ||
+        stageParticlesRef.current.length > 0;
 
       if (shouldContinue) {
         rafIdRef.current = window.requestAnimationFrame(tick);
@@ -1296,7 +1403,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     };
 
     rafIdRef.current = window.requestAnimationFrame(tick);
-  }, [onStopNote, renderFrame]);
+  }, [renderFrame, stopSongAudio]);
 
   const releaseAllLiveNotes = useCallback(() => {
     const now = performance.now();
@@ -1428,9 +1535,9 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       if (ctx) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
-      if (!demoPlayingRef.current && modeRef.current === 'falling' && stardustRef.current.length === 0) {
+      if (!demoPlayingRef.current && modeRef.current === 'falling' && visualSettingsRef.current.effect === 'sparks' && stardustRef.current.length === 0) {
         const kbHeight = Math.max(104, Math.min(154, Math.round(h * 0.22)));
-        const fx = buildInitialShowcaseFx(w, h - kbHeight, themeRef.current);
+        const fx = buildInitialShowcaseFx(w, h - kbHeight, themeRef.current, keyboardSizeRef.current);
         stardustRef.current = fx.stardust;
         streaksRef.current = fx.streaks;
         mistsRef.current = fx.mists;
@@ -1449,8 +1556,9 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     const { width, height } = sizeRef.current;
     const kbHeight = Math.max(104, Math.min(154, Math.round(height * 0.22)));
     if (!demoPlaying) {
-      if (mode === 'falling') {
-        const fx = buildInitialShowcaseFx(width, height - kbHeight, themeId);
+      stageParticlesRef.current = [];
+      if (mode === 'falling' && effect === 'sparks') {
+        const fx = buildInitialShowcaseFx(width, height - kbHeight, themeId, keyboardSize);
         stardustRef.current = fx.stardust;
         streaksRef.current = fx.streaks;
         mistsRef.current = fx.mists;
@@ -1458,10 +1566,27 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         stardustRef.current = [];
         streaksRef.current = [];
         mistsRef.current = [];
+        if (mode === 'falling' && effect !== 'none') {
+          const random = mulberry32(325);
+          const theme = VISUALIZER_THEMES[themeId];
+          const { byMidi } = getKeyRects(width, keyboardSize);
+          for (const [index, midi] of [47, 54, 64, 71, 79].entries()) {
+            const rect = byMidi.get(midi);
+            if (!rect) continue;
+            const { primary } = getNoteColors(theme, midi, index < 2 ? 'left' : 'right');
+            const burst = createStageBurst(effect, rect.x + rect.w / 2, height - kbHeight - 5, primary, 0.75, effectIntensity, random);
+            for (let tick = 0; tick < 10 + index * 3; tick++) {
+              for (let i = 0; i < burst.length; i++) {
+                burst[i] = advanceStageParticle(burst[i], 1) ?? burst[i];
+              }
+            }
+            stageParticlesRef.current.push(...burst);
+          }
+        }
       }
       renderFrame(performance.now(), false);
     }
-  }, [themeId, mode, demoPlaying, renderFrame]);
+  }, [themeId, keyboardSize, effect, effectIntensity, noteStyle, mode, demoPlaying, renderFrame]);
 
   // Cleanup RAF & WSS relay on unmount
   useEffect(() => {
@@ -1470,25 +1595,11 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         window.cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = 0;
       }
-      const song = activeSongRef.current;
-      for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-        const ev = song.notes.find((n) => n.id === prevId);
-        if (ev) onStopNote(ev.midi);
-      }
-      activeDemoNoteIdsRef.current.clear();
+      stopSongAudio();
       relayRef.current?.disconnect();
       relayRef.current = null;
     };
-  }, [onStopNote]);
-
-  const stopSongAudio = useCallback(() => {
-    const song = activeSongRef.current;
-    for (const prevId of Array.from(activeDemoNoteIdsRef.current)) {
-      const ev = song.notes.find((n) => n.id === prevId);
-      if (ev) onStopNote(ev.midi);
-    }
-    activeDemoNoteIdsRef.current.clear();
-  }, [onStopNote]);
+  }, [stopSongAudio]);
 
   const loadSongIntoStage = useCallback(
     (songId: string, song: ParsedMidiSong, startInLearnMode: boolean) => {
@@ -1500,9 +1611,10 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       stardustRef.current = [];
       streaksRef.current = [];
       mistsRef.current = [];
+      stageParticlesRef.current = [];
       setActiveSongId(songId);
       setActiveSong(song);
-      activeSongRef.current = song;
+      activeSongRef.current = prepareMidiPlayback(song, keyboardSizeRef.current, visualSettingsRef.current.midiExpression);
       setLoopA(null);
       setLoopB(null);
       setLearnHits(0);
@@ -1582,6 +1694,14 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     async (id: string, startInLearnMode: boolean) => {
       const rec = await loadStoredMidi(id);
       if (!rec) return;
+      if (rec.source === 'upload') {
+        try {
+          loadSongIntoStage(rec.id, parseMidiFile(rec.midiBuffer, rec.title), startInLearnMode);
+          return;
+        } catch {
+          // Older library entries may only have usable cached notes.
+        }
+      }
       loadSongIntoStage(
         rec.id,
         {
@@ -1726,7 +1846,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     }
   }, [loopA, loopB]);
 
-  const handleToggleDemo = () => {
+  const handleToggleDemo = useCallback(() => {
     if (mode !== 'falling') {
       setMode('falling');
       modeRef.current = 'falling';
@@ -1747,7 +1867,19 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       }
       return next;
     });
-  };
+  }, [mode, ensureLoopRunning, stopSongAudio]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'Space' || event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+      if (midiLibraryOpen || remoteCalibOpen) return;
+      if (event.target instanceof Element && event.target.closest('input, select, textarea, button, summary, a, [contenteditable], [role="dialog"]')) return;
+      event.preventDefault();
+      handleToggleDemo();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleDemo, midiLibraryOpen, remoteCalibOpen]);
 
   const handleRestartDemo = () => {
     stopSongAudio();
@@ -1758,6 +1890,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     stardustRef.current = [];
     streaksRef.current = [];
     mistsRef.current = [];
+    stageParticlesRef.current = [];
     setLearnHits(0);
     setLearnStreak(0);
     setWaitingLabel('');
@@ -1776,24 +1909,15 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     const canvas = canvasRef.current;
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
     const { width, height } = sizeRef.current;
+    if (!rect.width || !rect.height) return null;
+    const x = (clientX - rect.left) * width / rect.width;
+    const y = (clientY - rect.top) * height / rect.height;
     const kbHeight = Math.max(104, Math.min(154, Math.round(height * 0.22)));
     const strikeY = height - kbHeight;
     if (y < strikeY) return null;
 
-    const { whiteRects, blackRects } = getKeyRects(width);
-    const blackBottom = strikeY + Math.round(kbHeight * 0.62);
-    if (y <= blackBottom) {
-      for (const bk of blackRects) {
-        if (x >= bk.x && x <= bk.x + bk.w) return bk.midi;
-      }
-    }
-    for (const wk of whiteRects) {
-      if (x >= wk.x && x <= wk.x + wk.w) return wk.midi;
-    }
-    return null;
+    return hitTestKeyboard(x / width, (y - strikeY) / kbHeight, keyboardSize)?.midi ?? null;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1804,7 +1928,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     handleExternalPartnerMessage({
       type: 'noteOn',
       midi,
-      velocity: 0.88,
+      velocity: e.pointerType !== 'mouse' && e.pressure > 0 ? e.pressure : 0.88,
       timestampMs: Date.now(),
     });
   };
@@ -1928,9 +2052,11 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
     () => formatActiveNotes(activeDisplayNotes),
     [activeDisplayNotes]
   );
+  const lightPalette = VISUALIZER_THEMES[themeId].isLight;
+  const displayedPalettes = filterVisualizerThemes(lightPalette);
 
   return (
-    <main className="flex flex-1 min-h-0 flex-col overflow-hidden bg-[#020307]">
+    <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
       {/* Sleek Modern Glass Studio Control Bar */}
       <section
         aria-label="Partner-Computer Steuerung"
@@ -1971,11 +2097,12 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         </div>
 
         {/* Transport, MIDI Library & Recording Group */}
-        <div className="inline-flex items-center gap-1.5 shrink-0">
+        <div className="inline-flex max-w-full flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={handleToggleDemo}
             aria-pressed={demoPlaying}
+            title="Abspielen oder pausieren (Leertaste)"
             className={`inline-flex h-8 items-center gap-1.5 rounded-lg px-3 text-xs font-semibold transition-all whitespace-nowrap ${
               demoPlaying
                 ? 'bg-amber-400/20 text-amber-100 border border-amber-400/40'
@@ -2037,29 +2164,53 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           </button>
         </div>
 
-        {/* Visual Palette + Instrument Group */}
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-white/[0.08] bg-white/[0.04] px-2">
-            <Sparkles className="h-3.5 w-3.5 text-sky-300 shrink-0" aria-hidden="true" />
-            <label htmlFor="partner-theme-select" className="sr-only">
-              Farbschema wählen
+        <details className="studio-drawer" name="partner-tools">
+          <summary className="studio-chip"><Sparkles size={14} aria-hidden="true" /> Visuals &amp; Design</summary>
+          <div className="studio-glass studio-drawer-panel visuals-studio">
+            <div className="studio-segment" role="group" aria-label="Helligkeit der Bühne">
+              {([true, false] as const).map((light) => (
+                <button key={String(light)} type="button" aria-pressed={lightPalette === light}
+                  onClick={() => { if (light !== lightPalette) setThemeId(filterVisualizerThemes(light)[0].id); }}>
+                  {light ? 'Hell' : 'Dunkel'}
+                </button>
+              ))}
+            </div>
+            <label>
+              Farbpalette
+              <select value={themeId} onChange={(e) => setThemeId(e.target.value as VisualizerThemeId)}>
+                {displayedPalettes.map((palette) => <option key={palette.id} value={palette.id}>{palette.label}</option>)}
+              </select>
             </label>
-            <select
-              id="partner-theme-select"
-              value={themeId}
-              onChange={(e) => setThemeId(e.target.value as VisualizerThemeId)}
-              className="bg-transparent text-xs font-medium text-slate-100 focus:outline-none pr-1"
-            >
-              {(Object.values(VISUALIZER_THEMES) as typeof VISUALIZER_THEMES[VisualizerThemeId][]).map(
-                (t) => (
-                  <option key={t.id} value={t.id} className="bg-[#0B0F1A] text-slate-100">
-                    {t.label}
-                  </option>
-                )
-              )}
-            </select>
+            <label>
+              Effekt
+              <select value={effect} onChange={(e) => setEffect(e.target.value as VisualizerEffectId)}>
+                {Object.entries(VISUALIZER_EFFECTS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+            <label>
+              Notenstil
+              <select value={noteStyle} onChange={(e) => setNoteStyle(e.target.value as VisualizerNoteStyle)}>
+                {Object.entries(VISUALIZER_NOTE_STYLES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+              </select>
+            </label>
+            <label>
+              Effektintensität: {Math.round(effectIntensity * 100)} %
+              <input type="range" className="studio-slider" min={EFFECT_INTENSITY_MIN} max={EFFECT_INTENSITY_MAX}
+                step={0.05} value={effectIntensity} disabled={effect === 'none'}
+                onChange={(e) => setEffectIntensity(e.currentTarget.valueAsNumber)} />
+            </label>
           </div>
+        </details>
 
+        <details className="studio-drawer" name="partner-tools">
+          <summary className="studio-chip">Instrument &amp; Verbindung</summary>
+          <div className="studio-glass studio-drawer-panel flex flex-wrap items-center gap-2 p-3">
+            {dynamicsControl}
+            <button type="button" className="studio-chip" aria-pressed={midiExpression} onClick={onToggleMidiExpression}
+              title="Gleichförmige MIDI-Stücke dezent phrasieren">
+              MIDI-Ausdruck
+            </button>
+        <div className="flex items-center gap-1.5 shrink-0">
           <label htmlFor="partner-instrument-select" className="sr-only">
             PC-Instrument wählen
           </label>
@@ -2087,7 +2238,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
         </div>
 
         {/* Audio & Pairing Group */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex max-w-full flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={onTogglePcAudio}
@@ -2161,11 +2312,16 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             Fern-Kalibrierung
           </button>
 
+        </div>
+          </div>
+        </details>
+
           <button
             type="button"
             onClick={() => setCinemaMode((v) => !v)}
             aria-pressed={cinemaMode}
             title={cinemaMode ? 'Fußleiste einblenden' : 'Kino-Modus (maximale Bühne)'}
+            aria-label={cinemaMode ? 'Kino-Modus verlassen' : 'Kino-Modus einschalten'}
             className={`inline-flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
               cinemaMode
                 ? 'border-sky-400/50 bg-sky-400/15 text-sky-200'
@@ -2178,7 +2334,6 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
               <Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />
             )}
           </button>
-        </div>
 
         {/* Right-aligned live chord readout */}
         <div className="ml-auto flex items-center gap-2 font-mono text-xs tabular-nums text-slate-300 whitespace-nowrap shrink-0">
@@ -2195,7 +2350,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
       {!cinemaMode && mode === 'falling' && (
         <section
           aria-label="Lernhilfe, Leuchttasten und Playback-Steuerung"
-          className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] bg-[#070B14] px-3 sm:px-5 py-2 text-xs text-slate-200"
+          className="studio-glass flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-white/[0.07] px-3 sm:px-5 py-2 text-xs text-slate-200"
         >
           {/* Active Song Title */}
           <button
@@ -2207,6 +2362,9 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             {activeSong.title}
           </button>
 
+          <details className="studio-drawer" name="partner-tools">
+            <summary className="studio-chip">Üben &amp; Tempo</summary>
+            <div className="studio-glass studio-drawer-panel flex flex-wrap items-center gap-2 p-3">
           {/* Playback Option Selector: Playback | Mitspielen | Warten (Lernhilfe) */}
           <div
             className="inline-flex h-7 items-center rounded-md border border-white/[0.08] bg-white/[0.03] p-0.5 shrink-0"
@@ -2417,6 +2575,9 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             </button>
           </div>
 
+            </div>
+          </details>
+
           {/* Interactive Timeline Scrubber */}
           <div className="flex flex-1 min-w-[160px] items-center gap-2">
             <span className="font-mono text-[11px] tabular-nums text-slate-400 whitespace-nowrap">
@@ -2520,7 +2681,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerUp}
           className="block h-full w-full touch-none cursor-pointer"
-          aria-label="Partner-Computer Falling-Notes Konzertbühne mit 61 Tasten"
+          aria-label={`Partner-Computer Konzertbühne mit ${keyboardSize} Tasten`}
         />
 
         {/* Sleek Floating 5-Digit Pairing Card */}
@@ -2717,7 +2878,7 @@ export const PartnerVisualizerView: React.FC<PartnerVisualizerViewProps> = ({
             </span>
             <span className="hidden md:inline text-slate-600" aria-hidden="true">·</span>
             <span className="hidden md:inline">
-              Klaviatur direkt spielbar · Tastatur A–L · Leertaste = Sustain
+              Leertaste: Abspielen/Pause · S: Sustain · F: Vollbild
             </span>
           </div>
         </footer>

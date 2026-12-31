@@ -1,9 +1,10 @@
 import React, { useEffect, useRef } from 'react';
 import {
   ARUCO_4X4_50,
-  BLACK_KEYS_61,
-  WHITE_KEYS_61,
-  hitTestKeyboard61,
+  getKeyboardSpec,
+  hitTestKeyboard,
+  midiToNoteName,
+  type KeyboardSize,
 } from '../logic/keyboardGeometry';
 import {
   applyHomography,
@@ -24,6 +25,7 @@ export interface VisualFingertip {
 }
 
 interface LiveCameraStageProps {
+  keyboardSize: KeyboardSize;
   cameraMode: 'studio' | 'webcam';
   ultraWideZoom: boolean;
   focusAeLocked: boolean;
@@ -80,7 +82,8 @@ function drawStudioDeskBackdrop(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  ultraWide: boolean
+  ultraWide: boolean,
+  keyboardSize: KeyboardSize
 ) {
   // Deep calibrated dark-oak desk surface
   const bg = ctx.createLinearGradient(0, 0, 0, h);
@@ -142,8 +145,8 @@ function drawStudioDeskBackdrop(
   ctx.textAlign = 'center';
   ctx.fillText(
     w < 560
-      ? 'PAPERPIANO CV · 61 TASTEN (C2–C7)'
-      : 'PAPERPIANO CV · A3 61-KEY PRINT TEMPLATE (C2–C7 · MIDI 36–96 · DICT_4X4_50)',
+      ? `PAPERPIANO CV · ${keyboardSize} TASTEN`
+      : `PAPERPIANO CV · ${keyboardSize} TASTEN · ${midiToNoteName(getKeyboardSpec(keyboardSize).midiMin)}–${midiToNoteName(getKeyboardSpec(keyboardSize).midiMax)} · DICT_4X4_50`,
     w * 0.5,
     paperQuad[0].y + 22
   );
@@ -161,6 +164,7 @@ function drawStudioDeskBackdrop(
 }
 
 export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
+  keyboardSize,
   cameraMode,
   ultraWideZoom,
   focusAeLocked,
@@ -179,6 +183,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
   const dragCornerRef = useRef<number>(-1);
   const activePointerMidiRef = useRef<Map<number, number>>(new Map());
   const latestPropsRef = useRef({
+    keyboardSize,
     cameraMode,
     ultraWideZoom,
     focusAeLocked,
@@ -190,6 +195,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
   });
 
   latestPropsRef.current = {
+    keyboardSize,
     cameraMode,
     ultraWideZoom,
     focusAeLocked,
@@ -224,6 +230,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
     const w = rect.width;
     const h = rect.height;
     const props = latestPropsRef.current;
+    const { whiteKeys, blackKeys } = getKeyboardSpec(props.keyboardSize);
 
     // 1. Draw camera feed or deterministic studio paper desk
     const video = videoRef.current;
@@ -236,7 +243,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
       const dh = vh * cover;
       ctx.drawImage(video, (w - dw) / 2, (h - dh) / 2, dw, dh);
     } else {
-      drawStudioDeskBackdrop(ctx, w, h, props.ultraWideZoom);
+      drawStudioDeskBackdrop(ctx, w, h, props.ultraWideZoom, props.keyboardSize);
     }
 
     // 2. Compute pixel quad and 3x3 homography H (unit keyboard -> screen pixels)
@@ -257,7 +264,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
       };
 
       // White keys layer
-      for (const key of WHITE_KEYS_61) {
+      for (const key of whiteKeys) {
         const isPressed = props.activeNotes.has(key.midi);
         const poly = [
           applyHomography(H, { x: key.u0, y: 0 }),
@@ -290,7 +297,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
       }
 
       // Black keys layer (higher hit priority)
-      for (const key of BLACK_KEYS_61) {
+      for (const key of blackKeys) {
         const isPressed = props.activeNotes.has(key.midi);
         const poly = [
           applyHomography(H, { x: key.u0, y: 0 }),
@@ -457,7 +464,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
     const Hinv = invertHomography(H);
     if (!Hinv) return null;
     const kb = applyHomography(Hinv, normPt);
-    const key = hitTestKeyboard61(kb.x, kb.y);
+    const key = hitTestKeyboard(kb.x, kb.y, keyboardSize);
     return key ? key.midi : null;
   };
 
@@ -489,7 +496,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
     const midi = resolveKeyFromPointer(norm);
     if (midi !== null) {
       activePointerMidiRef.current.set(e.pointerId, midi);
-      onPointerNoteOn(e.pointerId, midi, 0.82);
+      onPointerNoteOn(e.pointerId, midi, e.pointerType !== 'mouse' && e.pressure > 0 ? e.pressure : 0.82);
     }
   };
 
@@ -522,7 +529,7 @@ export const LiveCameraStage: React.FC<LiveCameraStageProps> = ({
         onPointerNoteOff(e.pointerId);
         if (nextMidi !== null) {
           activePointerMidiRef.current.set(e.pointerId, nextMidi);
-          onPointerNoteOn(e.pointerId, nextMidi, 0.78);
+          onPointerNoteOn(e.pointerId, nextMidi, e.pointerType !== 'mouse' && e.pressure > 0 ? e.pressure : 0.78);
         } else {
           activePointerMidiRef.current.delete(e.pointerId);
         }
