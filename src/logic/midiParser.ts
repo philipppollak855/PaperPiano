@@ -1,5 +1,6 @@
 import type { ScheduledNoteEvent } from './partnerVisualizer';
 import { buildConcertDemoScore } from './partnerVisualizer';
+import { getKeyboardSpec, type KeyboardSize } from './keyboardGeometry';
 
 export interface ParsedMidiSong {
   title: string;
@@ -188,7 +189,7 @@ export function parseMidiFile(buffer: ArrayBuffer, fallbackTitle = 'Unbenanntes 
       if (eventType === 0x90 && d2 > 0) {
         const key = (channel << 8) | d1;
         const stack = activeStarts.get(key) ?? [];
-        stack.push({ startTick: absTick, velocity: Math.max(0.12, Math.min(1, d2 / 127)) });
+        stack.push({ startTick: absTick, velocity: d2 / 127 });
         activeStarts.set(key, stack);
       } else if (eventType === 0x80 || (eventType === 0x90 && d2 === 0)) {
         const key = (channel << 8) | d1;
@@ -287,10 +288,7 @@ export function parseMidiFile(buffer: ArrayBuffer, fallbackTitle = 'Unbenanntes 
     const endMs = Math.max(startMs + 60, Math.round(tickToMs(n.endTick) - firstStartMs + leadInMs));
     if (endMs > maxEndMs) maxEndMs = endMs;
 
-    // Fit extreme notes into 61-key range (C2=36..C7=96) by octaves if needed
-    let midi = n.midi;
-    while (midi < 36) midi += 12;
-    while (midi > 96) midi -= 12;
+    const midi = n.midi;
 
     const hand: 'left' | 'right' =
       multiTrackHandMap.size >= 2
@@ -320,6 +318,69 @@ export function parseMidiFile(buffer: ArrayBuffer, fallbackTitle = 'Unbenanntes 
     bpm,
     trackCount: parsedTracks,
   };
+}
+
+export function finalizeRecordedNotes(
+  notes: ScheduledNoteEvent[],
+  held: Map<number, { startMs: number; velocity: number }>,
+  endMs: number,
+  pitches: Iterable<number> = held.keys(),
+  minDurationMs = 60,
+): boolean {
+  const previousCount = notes.length;
+  for (const midi of pitches) {
+    const started = held.get(midi);
+    if (!started) continue;
+    held.delete(midi);
+    notes.push({
+      id: notes.length + 1,
+      midi,
+      startMs: started.startMs,
+      durationMs: Math.max(minDurationMs, endMs - started.startMs),
+      velocity: started.velocity,
+      hand: midi < 60 ? 'left' : 'right',
+    });
+  }
+  return notes.length !== previousCount;
+}
+
+export function enhanceMidiDynamics(notes: ScheduledNoteEvent[], bpm = 120): ScheduledNoteEvent[] {
+  if (notes.length < 4) return notes;
+  let low = 1;
+  let high = 0;
+  let start = Infinity;
+  for (const note of notes) {
+    if (!Number.isFinite(note.velocity) || note.velocity <= 0 || note.velocity > 1) return notes;
+    low = Math.min(low, note.velocity);
+    high = Math.max(high, note.velocity);
+    start = Math.min(start, note.startMs);
+  }
+  if (high - low > 6 / 127) return notes;
+
+  const beatMs = 60000 / (Number.isFinite(bpm) && bpm > 0 ? bpm : 120);
+  return notes.map((note) => {
+    const beat = (note.startMs - start) / beatMs;
+    const beatIndex = Math.round(beat);
+    const pulse = Math.abs(beat - beatIndex) < 0.09 ? (beatIndex % 4 === 0 ? 3 : 0.8) : -1.4;
+    const phrase = 2.4 * Math.sin((beat / 8) * Math.PI * 2 - Math.PI / 5);
+    const voicing = note.hand === 'right' ? 3 : -3;
+    const nuance = 1.2 * Math.sin(note.id * 2.39996 + note.midi * 0.17);
+    const room = Math.min(1, 0.25 + note.velocity * 4, 0.25 + (1 - note.velocity) * 4);
+    const velocity = Math.max(1 / 127, Math.min(1, note.velocity + (pulse + phrase + voicing + nuance) * room / 127));
+    return { ...note, velocity };
+  });
+}
+
+export function prepareMidiPlayback(song: ParsedMidiSong, size: KeyboardSize, expressive: boolean): ParsedMidiSong {
+  const { midiMin, midiMax } = getKeyboardSpec(size);
+  const voiced = expressive ? enhanceMidiDynamics(song.notes, song.bpm) : song.notes;
+  const notes = voiced.some(({ midi }) => midi < midiMin || midi > midiMax) ? voiced.map((note) => {
+    let midi = note.midi;
+    while (midi < midiMin) midi += 12;
+    while (midi > midiMax) midi -= 12;
+    return midi === note.midi ? note : { ...note, midi };
+  }) : voiced;
+  return notes === song.notes ? song : { ...song, notes };
 }
 
 // ============================================================================
@@ -373,7 +434,7 @@ export function encodeMidiFile(
     const startTick = msToTick(n.startMs);
     const endTick = Math.max(startTick + 16, msToTick(n.startMs + n.durationMs));
     const midi = Math.max(0, Math.min(127, Math.round(n.midi)));
-    const vel = Math.max(12, Math.min(127, Math.round(n.velocity * 127)));
+    const vel = Math.max(1, Math.min(127, Math.round(n.velocity * 127)));
     msgs.push({ tick: startTick, order: 10, bytes: [0x90, midi, vel] });
     msgs.push({ tick: endTick, order: 5, bytes: [0x80, midi, 0x00] });
   }

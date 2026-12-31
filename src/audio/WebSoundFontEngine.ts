@@ -1,6 +1,34 @@
 import { midiToFrequency } from '../logic/keyboardGeometry';
 import { parseSoundFont2, type ParsedSoundFont } from '../logic/sf2Parser';
 
+export const DYNAMICS_PROFILES = {
+  natural: 'Natürlich',
+  concert: 'Konzert',
+  soft: 'Sanft',
+  flat: 'Linear',
+} as const;
+
+export type DynamicsProfile = keyof typeof DYNAMICS_PROFILES;
+
+const RESPONSE = {
+  natural: { exponent: 1.85, peak: 1, cutoffLow: 0.42, cutoffHigh: 1.05, attackSlow: 2.6, attackFast: 0.85 },
+  concert: { exponent: 2.45, peak: 1.13, cutoffLow: 0.31, cutoffHigh: 1.26, attackSlow: 3.2, attackFast: 0.65 },
+  soft: { exponent: 1.45, peak: 0.78, cutoffLow: 0.46, cutoffHigh: 0.76, attackSlow: 2.9, attackFast: 1.3 },
+  flat: { exponent: 1, peak: 1, cutoffLow: 1, cutoffHigh: 1, attackSlow: 1, attackFast: 1 },
+} as const;
+
+export function computeVoiceDynamics(velocity: number, profile: DynamicsProfile = 'natural') {
+  const v = Number.isFinite(velocity) ? Math.max(0, Math.min(1, velocity)) : 0;
+  const response = RESPONSE[profile];
+  return {
+    amplitude: response.peak * Math.pow(v, response.exponent),
+    cutoffScale: response.cutoffLow + (response.cutoffHigh - response.cutoffLow) * v,
+    attackScale: response.attackSlow + (response.attackFast - response.attackSlow) * v,
+  };
+}
+
+type VoiceDynamics = ReturnType<typeof computeVoiceDynamics>;
+
 export interface InstrumentPreset {
   id: string;
   label: string;
@@ -44,6 +72,7 @@ export class WebSoundFontEngine {
   private presets: InstrumentPreset[] = [...DEFAULT_GM_PRESETS];
   private selectedPresetId = DEFAULT_GM_PRESETS[0].id;
   private sustainEnabled = false;
+  private dynamicsProfile: DynamicsProfile = 'natural';
   private masterVolume = 0.8;
   private reverbMix = 0.22;
 
@@ -197,6 +226,8 @@ export class WebSoundFontEngine {
   }
 
   public noteOn(midi: number, velocity = 0.8): void {
+    const dynamics = computeVoiceDynamics(velocity, this.dynamicsProfile);
+    if (dynamics.amplitude <= 0) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.dryGain || !this.reverbNode) return;
 
@@ -205,14 +236,17 @@ export class WebSoundFontEngine {
     this.sustainedNotes.delete(midi);
 
     const preset = this.getSelectedPreset();
-    const vel = Math.max(0.1, Math.min(1, velocity));
 
     if (preset.isSf2 && this.sf2 && this.sf2AudioBuffer && preset.sf2Index !== undefined) {
-      const started = this.triggerSf2Voice(ctx, midi, vel, preset.sf2Index);
+      const started = this.triggerSf2Voice(ctx, midi, dynamics, preset.sf2Index);
       if (started) return;
     }
 
-    this.triggerBuiltInGmVoice(ctx, midi, vel, preset.gmProgram);
+    this.triggerBuiltInGmVoice(ctx, midi, dynamics, preset.gmProgram);
+  }
+
+  public setDynamicsProfile(profile: DynamicsProfile): void {
+    this.dynamicsProfile = profile;
   }
 
   public noteOff(midi: number): void {
@@ -239,7 +273,7 @@ export class WebSoundFontEngine {
     this.activeVoices.delete(midi);
   }
 
-  private triggerSf2Voice(ctx: AudioContext, midi: number, vel: number, presetIdx: number): boolean {
+  private triggerSf2Voice(ctx: AudioContext, midi: number, dynamics: VoiceDynamics, presetIdx: number): boolean {
     if (!this.sf2 || !this.sf2AudioBuffer || !this.dryGain || !this.reverbNode) return false;
     const zones = this.sf2.presetZones.get(presetIdx) ?? [];
     const zone = zones.find((z) => midi >= z.keyLo && midi <= z.keyHi) ?? zones[0];
@@ -271,10 +305,19 @@ export class WebSoundFontEngine {
 
     const env = ctx.createGain();
     const now = ctx.currentTime;
-    env.gain.setValueAtTime(0.0001, now);
-    env.gain.linearRampToValueAtTime(vel * 0.65, now + 0.006);
+    env.gain.setValueAtTime(0, now);
+    env.gain.linearRampToValueAtTime(dynamics.amplitude * 0.65, now + 0.006 * dynamics.attackScale);
 
-    src.connect(env);
+    if (dynamics.cutoffScale !== 1) {
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.Q.value = 0;
+      filter.frequency.setValueAtTime(Math.min(ctx.sampleRate * 0.49, 17500 * dynamics.cutoffScale), now);
+      src.connect(filter);
+      filter.connect(env);
+    } else {
+      src.connect(env);
+    }
     env.connect(this.dryGain);
     env.connect(this.reverbNode);
     src.start(now);
@@ -300,7 +343,7 @@ export class WebSoundFontEngine {
     return true;
   }
 
-  private triggerBuiltInGmVoice(ctx: AudioContext, midi: number, vel: number, gmProgram: number): void {
+  private triggerBuiltInGmVoice(ctx: AudioContext, midi: number, dynamics: VoiceDynamics, gmProgram: number): void {
     if (!this.dryGain || !this.reverbNode) return;
     const freq = midiToFrequency(midi);
     const now = ctx.currentTime;
@@ -308,6 +351,8 @@ export class WebSoundFontEngine {
     const voiceGain = ctx.createGain();
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
+    filter.Q.value = 0;
+    const { amplitude, cutoffScale, attackScale } = dynamics;
 
     const oscs: OscillatorNode[] = [];
     let releaseSec = 0.28;
@@ -321,9 +366,9 @@ export class WebSoundFontEngine {
         [3, 'sine', 0.16],
         [4, 'sawtooth', 0.09],
       ];
-      filter.frequency.setValueAtTime(3400, now);
-      voiceGain.gain.setValueAtTime(0.0001, now);
-      voiceGain.gain.linearRampToValueAtTime(vel * 0.42, now + 0.035);
+      filter.frequency.setValueAtTime(3400 * cutoffScale, now);
+      voiceGain.gain.setValueAtTime(0, now);
+      voiceGain.gain.linearRampToValueAtTime(amplitude * 0.42, now + 0.035 * attackScale);
       releaseSec = 0.22;
 
       for (const [mult, type, amp] of partials) {
@@ -339,12 +384,12 @@ export class WebSoundFontEngine {
       }
     } else if (gmProgram === 4) {
       // E-Piano (Rhodes-like warm tine + bell attack)
-      filter.frequency.setValueAtTime(2200 + vel * 1800, now);
-      filter.frequency.exponentialRampToValueAtTime(950, now + 1.4);
-      voiceGain.gain.setValueAtTime(0.0001, now);
-      voiceGain.gain.linearRampToValueAtTime(vel * 0.55, now + 0.005);
-      voiceGain.gain.exponentialRampToValueAtTime(vel * 0.16, now + 0.8);
-      voiceGain.gain.exponentialRampToValueAtTime(0.001, now + 3.2);
+      filter.frequency.setValueAtTime(4000 * cutoffScale, now);
+      filter.frequency.exponentialRampToValueAtTime(950 * cutoffScale, now + 1.4);
+      voiceGain.gain.setValueAtTime(0, now);
+      voiceGain.gain.linearRampToValueAtTime(amplitude * 0.55, now + 0.005 * attackScale);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.16, now + 0.8);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.001, now + 3.2);
       releaseSec = 0.30;
 
       const osc1 = ctx.createOscillator();
@@ -365,12 +410,12 @@ export class WebSoundFontEngine {
       oscs.push(osc1, osc2);
     } else if (gmProgram === 6) {
       // Cembalo (Harpsichord — bright plucked sawtooth harmonics)
-      filter.frequency.setValueAtTime(5200, now);
-      filter.frequency.exponentialRampToValueAtTime(1600, now + 0.65);
-      voiceGain.gain.setValueAtTime(0.0001, now);
-      voiceGain.gain.linearRampToValueAtTime(vel * 0.45, now + 0.003);
-      voiceGain.gain.exponentialRampToValueAtTime(vel * 0.08, now + 0.55);
-      voiceGain.gain.exponentialRampToValueAtTime(0.001, now + 1.4);
+      filter.frequency.setValueAtTime(5200 * cutoffScale, now);
+      filter.frequency.exponentialRampToValueAtTime(1600 * cutoffScale, now + 0.65);
+      voiceGain.gain.setValueAtTime(0, now);
+      voiceGain.gain.linearRampToValueAtTime(amplitude * 0.45, now + 0.003 * attackScale);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.08, now + 0.55);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.001, now + 1.4);
       releaseSec = 0.11;
 
       const osc1 = ctx.createOscillator();
@@ -390,9 +435,9 @@ export class WebSoundFontEngine {
       oscs.push(osc1, osc2);
     } else if (gmProgram === 48) {
       // Streicher-Ensemble (Warm detuned sawtooth ensemble with slow bow attack)
-      filter.frequency.setValueAtTime(2100, now);
-      voiceGain.gain.setValueAtTime(0.0001, now);
-      voiceGain.gain.linearRampToValueAtTime(vel * 0.36, now + 0.22);
+      filter.frequency.setValueAtTime(2100 * cutoffScale, now);
+      voiceGain.gain.setValueAtTime(0, now);
+      voiceGain.gain.linearRampToValueAtTime(amplitude * 0.36, now + 0.22 * attackScale);
       releaseSec = 0.55;
 
       for (const detune of [-9, 0, 9]) {
@@ -409,14 +454,14 @@ export class WebSoundFontEngine {
       }
     } else {
       // Konzertflügel (Acoustic Grand Piano — percussive hammer + rich harmonic decay)
-      const brightness = Math.min(7200, freq * (4.5 + vel * 4.5));
+      const brightness = Math.min(ctx.sampleRate * 0.49, Math.max(1100, freq * 9) * cutoffScale);
       filter.frequency.setValueAtTime(brightness, now);
-      filter.frequency.exponentialRampToValueAtTime(Math.max(450, freq * 1.8), now + 1.5);
+      filter.frequency.exponentialRampToValueAtTime(Math.min(brightness, Math.max(450, freq * 1.8) * cutoffScale), now + 1.5);
 
-      voiceGain.gain.setValueAtTime(0.0001, now);
-      voiceGain.gain.linearRampToValueAtTime(vel * 0.60, now + 0.004);
-      voiceGain.gain.exponentialRampToValueAtTime(vel * 0.24, now + 0.45);
-      voiceGain.gain.exponentialRampToValueAtTime(0.001, now + 3.4);
+      voiceGain.gain.setValueAtTime(0, now);
+      voiceGain.gain.linearRampToValueAtTime(amplitude * 0.60, now + 0.004 * attackScale);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.24, now + 0.45);
+      voiceGain.gain.exponentialRampToValueAtTime(amplitude * 0.001, now + 3.4);
       releaseSec = 0.32;
 
       const layers: Array<[number, OscillatorType, number, number]> = [

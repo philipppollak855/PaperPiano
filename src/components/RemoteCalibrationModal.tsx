@@ -25,7 +25,7 @@ import {
   type Point2D,
   type QuadCorners,
 } from '../logic/homography';
-import { BLACK_KEYS_61, WHITE_KEYS_61 } from '../logic/keyboardGeometry';
+import { getKeyboardSpec, type KeyboardSize } from '../logic/keyboardGeometry';
 import type {
   RelayConnectionState,
   RemoteCalibCommand,
@@ -37,6 +37,7 @@ export interface RemoteCalibrationModalProps {
   relayStatus: RelayConnectionState;
   pairingCode: string;
   calibState: RemoteCalibState | null;
+  keyboardSize?: KeyboardSize;
   onSendCommand: (cmd: RemoteCalibCommand) => void;
   onOpenPairing: () => void;
   onClose: () => void;
@@ -84,6 +85,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
   relayStatus,
   pairingCode,
   calibState,
+  keyboardSize,
   onSendCommand,
   onOpenPairing,
   onClose,
@@ -299,6 +301,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
   };
 
   // Exact 3x3 projective homography matching Android ArucoHomography & PaperPianoHud
+  const activeKeyboardSize = calibState?.keyboardSize ?? keyboardSize ?? 61;
   const projectedKeys = useMemo(() => {
     const quadPts: QuadCorners = [
       { x: localCorners[0][0] * VIEWBOX_W, y: localCorners[0][1] * VIEWBOX_H },
@@ -325,17 +328,18 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
       return `${p0.x.toFixed(1)},${p0.y.toFixed(1)} ${p1.x.toFixed(1)},${p1.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)} ${p3.x.toFixed(1)},${p3.y.toFixed(1)}`;
     };
 
-    const whitePolys = WHITE_KEYS_61.map((k) => ({
+    const { whiteKeys, blackKeys } = getKeyboardSpec(activeKeyboardSize);
+    const whitePolys = whiteKeys.map((k) => ({
       midi: k.midi,
       points: toPoly(k.u0, k.u1, 1),
     }));
-    const blackPolys = BLACK_KEYS_61.map((k) => ({
+    const blackPolys = blackKeys.map((k) => ({
       midi: k.midi,
       points: toPoly(k.u0, k.u1, k.v1),
     }));
     const borderPoints = quadPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
     return { quadPts, whitePolys, blackPolys, borderPoints };
-  }, [localCorners]);
+  }, [localCorners, activeKeyboardSize]);
 
   if (!open) return null;
 
@@ -356,7 +360,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Fern-Kalibrierung der Android-Kamera"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-5"
+      className="studio-dark-dialog fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md p-3 sm:p-5"
     >
       <div className="flex max-h-[94vh] w-full max-w-6xl flex-col overflow-hidden rounded-2xl border border-white/[0.12] bg-[#0A0F1A] text-slate-100 shadow-[0_30px_90px_rgba(0,0,0,0.85)]">
         {/* Header */}
@@ -371,7 +375,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
               </h2>
               <p className="text-[11px] text-slate-400">
                 {isConnected
-                  ? `Verbunden mit Handy (Code ${pairingCode}) · Winkel ${tiltDeg}° (${tiltDeg < 65 ? 'Flachwinkel' : 'Draufsicht'})`
+                  ? `Verbunden mit Handy (Code ${pairingCode})${calibState?.keyboardSize ? ` · ${calibState.keyboardSize} Tasten` : ''} · Winkel ${tiltDeg}° (${tiltDeg < 65 ? 'Flachwinkel' : 'Draufsicht'})`
                   : 'Bitte zuerst über Handy-Code verbinden, um das Live-Kamerabild zu steuern.'}
               </p>
             </div>
@@ -424,7 +428,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
 
         {/* Body: Live Camera Calibration Canvas + Remote Control Sidebar */}
         <div className="grid flex-1 min-h-0 grid-cols-1 lg:grid-cols-[1fr_320px] overflow-y-auto lg:overflow-hidden">
-          {/* Left: Interactive 16:9 Live Camera View + Draggable 4-Corner Projective 61-Key Overlay */}
+          {/* Left: Live camera view and draggable keyboard overlay */}
           <div className="flex flex-col items-center justify-center bg-[#04070E] p-4">
             {!isConnected ? (
               <div className="flex max-w-md flex-col items-center rounded-2xl border border-white/[0.09] bg-[#0B1220] p-6 text-center">
@@ -461,7 +465,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                     </div>
                   )}
 
-                  {/* Interactive Projective 61-Key & 4-Corner SVG Overlay */}
+                  {/* Projective keyboard and corner handles */}
                   <svg
                     ref={svgRef}
                     viewBox={`0 0 ${VIEWBOX_W} ${VIEWBOX_H}`}
@@ -472,7 +476,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                     onPointerCancel={handleSvgPointerUp}
                     className="absolute inset-0 h-full w-full touch-none cursor-crosshair"
                   >
-                    {/* 36 White keys */}
+                    {/* White keys */}
                     {projectedKeys.whitePolys.map((k) => (
                       <polygon
                         key={k.midi}
@@ -483,7 +487,7 @@ export const RemoteCalibrationModal: React.FC<RemoteCalibrationModalProps> = ({
                       />
                     ))}
 
-                    {/* 25 Black keys */}
+                    {/* Black keys */}
                     {projectedKeys.blackPolys.map((k) => (
                       <polygon
                         key={k.midi}

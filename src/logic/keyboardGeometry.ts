@@ -3,15 +3,15 @@ export interface PianoKey {
   name: string;
   octave: number;
   isBlack: boolean;
-  /** Normalized x start in [0, 1] across the 61-key span */
+  /** Normalized x start in [0, 1] across the keyboard */
   u0: number;
-  /** Normalized x end in [0, 1] across the 61-key span */
+  /** Normalized x end in [0, 1] across the keyboard */
   u1: number;
   /** Normalized y start in [0, 1] (top edge) */
   v0: number;
   /** Normalized y end in [0, 1] (bottom edge: 1.0 for white, 0.62 for black) */
   v1: number;
-  /** Index among white keys (0..35) or -1 for black keys */
+  /** Index among white keys or -1 for black keys */
   whiteIndex: number;
 }
 
@@ -21,6 +21,24 @@ export const TOTAL_KEYS = 61;
 export const WHITE_KEY_COUNT = 36;
 export const BLACK_KEY_COUNT = 25;
 export const BLACK_KEY_HEIGHT = 0.62;
+
+export type KeyboardSize = 61 | 88;
+
+export interface KeyboardSpec {
+  size: KeyboardSize;
+  midiMin: number;
+  midiMax: number;
+  whiteKeyCount: number;
+  blackKeyCount: number;
+  keys: readonly PianoKey[];
+  whiteKeys: readonly PianoKey[];
+  blackKeys: readonly PianoKey[];
+}
+
+const KEYBOARD_RANGES = {
+  61: { midiMin: MIDI_MIN, midiMax: MIDI_MAX, whiteKeyCount: WHITE_KEY_COUNT, blackKeyCount: BLACK_KEY_COUNT },
+  88: { midiMin: 21, midiMax: 108, whiteKeyCount: 52, blackKeyCount: 36 },
+} as const;
 
 const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'] as const;
 const BLACK_SEMITONES = new Set([1, 3, 6, 8, 10]);
@@ -47,12 +65,17 @@ export function midiToFrequency(midi: number): number {
 }
 
 export function buildKeyboard61(): PianoKey[] {
-  const whiteStep = 1 / WHITE_KEY_COUNT;
+  return buildKeyboard(61);
+}
+
+export function buildKeyboard(size: KeyboardSize): PianoKey[] {
+  const { midiMin, midiMax, whiteKeyCount } = KEYBOARD_RANGES[size];
+  const whiteStep = 1 / whiteKeyCount;
   const blackHalfWidth = (whiteStep * BLACK_KEY_WIDTH_RATIO) / 2;
   const keys: PianoKey[] = [];
   let whiteIdx = 0;
 
-  for (let midi = MIDI_MIN; midi <= MIDI_MAX; midi++) {
+  for (let midi = midiMin; midi <= midiMax; midi++) {
     const semitone = midi % 12;
     const isBlack = BLACK_SEMITONES.has(semitone);
     const name = midiToNoteName(midi);
@@ -97,6 +120,18 @@ export function buildKeyboard61(): PianoKey[] {
 export const KEYBOARD_61: readonly PianoKey[] = buildKeyboard61();
 export const WHITE_KEYS_61: readonly PianoKey[] = KEYBOARD_61.filter((k) => !k.isBlack);
 export const BLACK_KEYS_61: readonly PianoKey[] = KEYBOARD_61.filter((k) => k.isBlack);
+export const KEYBOARD_88: readonly PianoKey[] = buildKeyboard(88);
+export const WHITE_KEYS_88: readonly PianoKey[] = KEYBOARD_88.filter((k) => !k.isBlack);
+export const BLACK_KEYS_88: readonly PianoKey[] = KEYBOARD_88.filter((k) => k.isBlack);
+
+const KEYBOARD_SPECS: Record<KeyboardSize, KeyboardSpec> = {
+  61: { size: 61, ...KEYBOARD_RANGES[61], keys: KEYBOARD_61, whiteKeys: WHITE_KEYS_61, blackKeys: BLACK_KEYS_61 },
+  88: { size: 88, ...KEYBOARD_RANGES[88], keys: KEYBOARD_88, whiteKeys: WHITE_KEYS_88, blackKeys: BLACK_KEYS_88 },
+};
+
+export function getKeyboardSpec(size: KeyboardSize): KeyboardSpec {
+  return KEYBOARD_SPECS[size];
+}
 
 /**
  * Maps a normalized keyboard coordinate (u, v) in [0, 1] x [0, 1] to a MIDI note (36..96).
@@ -104,21 +139,25 @@ export const BLACK_KEYS_61: readonly PianoKey[] = KEYBOARD_61.filter((k) => k.is
  * Returns null if outside the keyboard rectangle.
  */
 export function hitTestKeyboard61(u: number, v: number): PianoKey | null {
-  if (u < 0 || u > 1 || v < 0 || v > 1) {
+  return hitTestKeyboard(u, v, 61);
+}
+
+export function hitTestKeyboard(u: number, v: number, size: KeyboardSize): PianoKey | null {
+  if (!Number.isFinite(u) || !Number.isFinite(v) || u < 0 || u > 1 || v < 0 || v > 1) {
     return null;
   }
 
+  const { whiteKeys, blackKeys, whiteKeyCount } = getKeyboardSpec(size);
   if (v <= BLACK_KEY_HEIGHT) {
-    for (let i = 0; i < BLACK_KEYS_61.length; i++) {
-      const key = BLACK_KEYS_61[i];
+    for (const key of blackKeys) {
       if (u >= key.u0 && u <= key.u1) {
         return key;
       }
     }
   }
 
-  const whiteIdx = Math.min(WHITE_KEY_COUNT - 1, Math.max(0, Math.floor(u * WHITE_KEY_COUNT)));
-  return WHITE_KEYS_61[whiteIdx] ?? null;
+  const whiteIdx = Math.min(whiteKeyCount - 1, Math.floor(u * whiteKeyCount));
+  return whiteKeys[whiteIdx] ?? null;
 }
 
 /**

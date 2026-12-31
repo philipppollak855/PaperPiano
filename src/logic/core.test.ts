@@ -1,9 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { computeVoiceDynamics, DYNAMICS_PROFILES } from '../audio/WebSoundFontEngine';
+import { RemoteCalibrationModal, type RemoteCalibrationModalProps } from '../components/RemoteCalibrationModal';
 import {
   KEYBOARD_61,
   WHITE_KEYS_61,
   BLACK_KEYS_61,
+  KEYBOARD_88,
+  WHITE_KEYS_88,
+  BLACK_KEYS_88,
+  getKeyboardSpec,
+  hitTestKeyboard,
   MIDI_MIN,
   MIDI_MAX,
   hitTestKeyboard61,
@@ -21,12 +30,19 @@ import {
 import { HybridTapDetector } from './tapDetector';
 import { parseSoundFont2 } from './sf2Parser';
 import { buildZipArchive, crc32 } from './zipBuilder';
-import { buildAllTileSvgFiles, computePrintLayout } from './printLayout';
+import { buildAllTileSvgFiles, computePrintLayout, getKeyboardLengthPresets } from './printLayout';
 import {
   buildConcertDemoScore,
   computeFallingNoteRectY,
   parsePartnerMessage,
   serializePartnerMessage,
+  VISUALIZER_THEMES,
+  VISUALIZER_EFFECTS,
+  VISUALIZER_NOTE_STYLES,
+  advanceStageParticle,
+  createStageBurst,
+  filterVisualizerThemes,
+  getNoteColors,
 } from './partnerVisualizer';
 import {
   buildMqttConnectPacket,
@@ -42,9 +58,59 @@ import {
 import {
   BUILTIN_MIDI_SONGS,
   encodeMidiFile,
+  enhanceMidiDynamics,
   evaluateLearningStep,
+  finalizeRecordedNotes,
   parseMidiFile,
+  prepareMidiPlayback,
 } from './midiParser';
+
+test('remote calibration grid prefers the phone layout and falls back to local or default size', () => {
+  const envelope = parseRelayEnvelope(JSON.stringify({
+    type: 'calibState',
+    corners: [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]],
+    keyboardSize: 88,
+  }), 'pc');
+  assert.ok(envelope?.kind === 'calibState');
+  const renderGrid = (calibState: RemoteCalibrationModalProps['calibState'], keyboardSize?: 61 | 88) =>
+    renderToStaticMarkup(createElement(RemoteCalibrationModal, {
+      open: true,
+      relayStatus: 'connected',
+      pairingCode: '12345',
+      calibState,
+      keyboardSize,
+      onSendCommand: () => {},
+      onOpenPairing: () => {},
+      onClose: () => {},
+    }));
+  for (const [markup, white, black] of [
+    [renderGrid(envelope.payload, 61), 52, 36],
+    [renderGrid(null, 88), 52, 36],
+    [renderGrid(null), 36, 25],
+  ] as const) {
+    assert.equal(markup.split('fill="rgba(255,255,255,0.13)"').length - 1, white);
+    assert.equal(markup.split('fill="rgba(9,12,18,0.68)"').length - 1, black);
+  }
+});
+
+test('recording closes remaining held notes at all-notes-off without duplicating prior releases', () => {
+  const notes: ReturnType<typeof parseMidiFile>['notes'] = [];
+  const held = new Map([
+    [21, { startMs: 100, velocity: 0.4 }],
+    [60, { startMs: 150, velocity: 0.6 }],
+    [108, { startMs: 390, velocity: 0.8 }],
+  ]);
+  assert.equal(finalizeRecordedNotes(notes, held, 300, [99]), false);
+  assert.equal(finalizeRecordedNotes(notes, held, 300, [60]), true);
+  assert.equal(finalizeRecordedNotes(notes, held, 400), true);
+  assert.deepEqual(notes, [
+    { id: 1, midi: 60, startMs: 150, durationMs: 150, velocity: 0.6, hand: 'right' },
+    { id: 2, midi: 21, startMs: 100, durationMs: 300, velocity: 0.4, hand: 'left' },
+    { id: 3, midi: 108, startMs: 390, durationMs: 60, velocity: 0.8, hand: 'right' },
+  ]);
+  assert.equal(held.size, 0);
+  assert.equal(finalizeRecordedNotes(notes, held, 500), false);
+});
 
 test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and handles handshake envelopes', () => {
   const code = generatePairingCode();
@@ -87,6 +153,16 @@ test('partnerRelay generates 5-digit codes, round-trips MQTT 3.1.1 packets, and 
   const noteEnv = parseRelayEnvelope(noteJson, 'pp_pc_99');
   assert.ok(noteEnv && noteEnv.kind === 'midi' && noteEnv.message.type === 'noteOn');
   assert.equal(noteEnv.message.midi, 64);
+});
+
+test('calibration relay accepts both keyboard sizes and ignores missing or invalid sizes', () => {
+  const corners = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+  for (const [keyboardSize, expected] of [[61, 61], [88, 88], [undefined, undefined], [76, undefined], ['88', undefined]]) {
+    const envelope = parseRelayEnvelope(JSON.stringify({ type: 'calibState', corners, keyboardSize }), 'pc');
+    assert.ok(envelope?.kind === 'calibState');
+    assert.equal(envelope.payload.keyboardSize, expected);
+  }
+  assert.equal(parseRelayEnvelope(JSON.stringify({ type: 'calibState', corners: [], keyboardSize: 88 }), 'pc'), null);
 });
 
 test('buildAllTileSvgFiles generates separate 1:1 mm paper-sized SVG files per sheet (e.g. 2x A3)', () => {
@@ -169,7 +245,103 @@ test('computePrintLayout produces exact mm key width and single/multi-page A4/A3
 
   // Clamping out-of-range values
   assert.equal(computePrintLayout(50, 'A4').keyboardLengthMm, 200);
-  assert.equal(computePrintLayout(5000, 'A3').keyboardLengthMm, 1200);
+  assert.equal(computePrintLayout(5000, 'A3').keyboardLengthMm, 1500);
+});
+
+test('88-key print layouts preserve physical scale, sheet bounds and overlap', () => {
+  const grand = computePrintLayout(1222, 'A4', 12, 88);
+  assert.equal(grand.keyboardSize, 88);
+  assert.equal(grand.whiteKeyCount, 52);
+  assert.equal(grand.whiteKeyWidthMm, 23.5);
+  assert.equal(grand.tiles.length, 5);
+  for (const [index, tile] of grand.tiles.entries()) {
+    if (index > 0) {
+      const previous = grand.tiles[index - 1];
+      assert.equal(previous.xOffsetMm + previous.sliceWidthMm - tile.xOffsetMm, 12);
+    }
+  }
+  const last = grand.tiles.at(-1)!;
+  assert.equal(last.xOffsetMm + last.sliceWidthMm, grand.totalWidthMm);
+  assert.equal(getKeyboardLengthPresets(88).at(-1)?.mm, 1222);
+  assert.equal(getKeyboardLengthPresets(61).at(-1)?.mm, 846);
+  assert.equal(computePrintLayout(348, 'A3', 12, 88).tiles.length, 1);
+  assert.equal(computePrintLayout(Number.NaN, 'A3', 12, 88).keyboardLengthMm, 348);
+  const maximum = computePrintLayout(1500, 'A4', 12, 88);
+  assert.ok(maximum.totalHeightMm <= maximum.paper.heightMm - 2 * maximum.paper.marginMm);
+  const [page] = buildAllTileSvgFiles(grand, '');
+  assert.equal(page.fileName, 'PaperPiano-88Tasten-1222mm-A4-Seite-1-von-5.svg');
+  assert.match(page.svgContent, /88 Tasten/);
+});
+
+test('88-key geometry covers A0 to C8 and hit-tests every key center', () => {
+  assert.equal(KEYBOARD_88.length, 88);
+  assert.equal(WHITE_KEYS_88.length, 52);
+  assert.equal(BLACK_KEYS_88.length, 36);
+  assert.equal(KEYBOARD_88[0].name, 'A0');
+  assert.equal(KEYBOARD_88[0].midi, 21);
+  assert.equal(KEYBOARD_88.at(-1)?.name, 'C8');
+  assert.equal(KEYBOARD_88.at(-1)?.midi, 108);
+  assert.equal(getKeyboardSpec(61).keys, KEYBOARD_61);
+  for (const key of KEYBOARD_88) {
+    const center = (key.u0 + key.u1) / 2;
+    assert.equal(hitTestKeyboard(center, key.isBlack ? 0.2 : 0.85, 88), key);
+    if (key.isBlack) assert.equal(hitTestKeyboard(center, 0.85, 88)?.isBlack, false);
+  }
+  assert.equal(hitTestKeyboard(0, 1, 88)?.midi, 21);
+  assert.equal(hitTestKeyboard(1, 1, 88)?.midi, 108);
+  assert.equal(hitTestKeyboard(1.01, 0, 88), null);
+  assert.equal(hitTestKeyboard(0.5, NaN, 88), null);
+});
+
+test('tap detector remaps and releases notes when keyboard size changes', () => {
+  const detector = new HybridTapDetector({ keyboardSize: 88 });
+  const sample = { id: 0, u: 0.001, v: 0.8, z: 0.45, timestampMs: 0 };
+  assert.deepEqual(detector.processFrame([sample]), []);
+  const [noteOn] = detector.processFrame([{ ...sample, z: 0.01, timestampMs: 25 }]);
+  assert.equal(noteOn.midi, 21);
+  const [noteOff] = detector.updateConfig({ keyboardSize: 61 });
+  assert.equal(noteOff.type, 'noteOff');
+  assert.equal(noteOff.midi, 21);
+  assert.deepEqual(detector.getActiveNotes(), []);
+  detector.processFrame([{ ...sample, timestampMs: 100 }]);
+  const [remapped] = detector.processFrame([{ ...sample, z: 0.01, timestampMs: 125 }]);
+  assert.equal(remapped.midi, 36);
+});
+
+test('visualizer offers light and dark palettes, chromatic colors and four bar styles', () => {
+  assert.equal(filterVisualizerThemes(true).length, 4);
+  assert.equal(filterVisualizerThemes(false).length, 7);
+  for (const [id, theme] of Object.entries(VISUALIZER_THEMES)) {
+    assert.equal(theme.id, id);
+    assert.match(theme.strikeLine, /^#[0-9a-f]{6}$/i);
+  }
+  const prism = VISUALIZER_THEMES['rainbow-prism'];
+  assert.notEqual(getNoteColors(prism, 60, 'right').primary, getNoteColors(prism, 61, 'right').primary);
+  assert.equal(getNoteColors(prism, 60, 'right').primary, getNoteColors(prism, 72, 'right').primary);
+  assert.deepEqual(Object.keys(VISUALIZER_NOTE_STYLES), ['glossy', 'neon-outline', 'glass', 'flat-minimal']);
+});
+
+test('stage effects emit bounded, intensity-scaled bursts and expire', () => {
+  assert.deepEqual(Object.keys(VISUALIZER_EFFECTS), ['sparks', 'fireworks', 'smoke', 'ripples', 'flames', 'petals', 'beams', 'none']);
+  for (const effect of ['fireworks', 'smoke', 'ripples', 'flames', 'petals', 'beams'] as const) {
+    const spawn = (intensity: number) => createStageBurst(effect, 120, 240, '#AA22BB', 1, intensity, () => 0.5);
+    const [first, ...others] = spawn(1.8);
+    assert.ok(others.length > 0);
+    assert.ok(spawn(1.8).length > spawn(0.3).length);
+    assert.deepEqual(spawn(100), spawn(1.8));
+    assert.deepEqual(spawn(NaN), []);
+    assert.equal(first.effect, effect);
+    assert.equal(first.tint, '#AA22BB');
+    assert.equal(first.y, 240);
+    const stepped = advanceStageParticle(first, 8)!;
+    assert.equal(stepped.age, 8);
+    if (effect === 'fireworks') assert.ok(stepped.vy > first.vy);
+    if (effect === 'smoke' || effect === 'flames') assert.ok(stepped.y < first.y);
+    if (effect === 'beams' || effect === 'ripples') assert.equal(stepped.y, first.y);
+    assert.equal(advanceStageParticle(first, 1000), null);
+  }
+  assert.deepEqual(createStageBurst('none', 0, 0, '#000', 1, 1), []);
+  assert.deepEqual(createStageBurst('sparks', 0, 0, '#000', 1, 1), []);
 });
 
 test('61-key geometry covers C2 (36) to C7 (96) with 36 white and 25 black keys', () => {
@@ -431,6 +603,65 @@ test('encodeMidiFile & parseMidiFile round-trip valid SMF Format 0 binary and bu
   }
 });
 
+test('voice dynamics map pianissimo to fortissimo through gain, timbre and attack', () => {
+  const pp = computeVoiceDynamics(24 / 127);
+  const ff = computeVoiceDynamics(114 / 127);
+  assert.ok(pp.amplitude < ff.amplitude / 10);
+  assert.ok(pp.cutoffScale < ff.cutoffScale);
+  assert.ok(pp.attackScale > ff.attackScale);
+  const concert = computeVoiceDynamics(1, 'concert');
+  assert.ok(concert.amplitude > computeVoiceDynamics(1).amplitude);
+  assert.ok(concert.cutoffScale > computeVoiceDynamics(1, 'soft').cutoffScale);
+  assert.deepEqual(computeVoiceDynamics(0.42, 'flat'), { amplitude: 0.42, cutoffScale: 1, attackScale: 1 });
+  for (const profile of Object.keys(DYNAMICS_PROFILES) as (keyof typeof DYNAMICS_PROFILES)[]) {
+    assert.equal(computeVoiceDynamics(0, profile).amplitude, 0);
+    assert.equal(computeVoiceDynamics(NaN, profile).amplitude, 0);
+    let previous = 0;
+    for (let step = 1; step <= 127; step++) {
+      const amplitude = computeVoiceDynamics(step / 127, profile).amplitude;
+      assert.ok(amplitude > previous);
+      previous = amplitude;
+    }
+  }
+});
+
+test('MIDI roundtrip preserves all velocity steps and folds pitches only for the selected keyboard', () => {
+  const notes = Array.from({ length: 127 }, (_, index) => ({
+    id: index + 1, midi: index % 2 ? 108 : 21, startMs: index * 250, durationMs: 100,
+    velocity: (index + 1) / 127, hand: index % 2 ? 'right' as const : 'left' as const,
+  }));
+  const parsed = parseMidiFile(encodeMidiFile(notes).buffer);
+  assert.deepEqual(parsed.notes.map((note) => note.velocity), notes.map((note) => note.velocity));
+  assert.deepEqual(parsed.notes.map((note) => note.midi), notes.map((note) => note.midi));
+  assert.equal(prepareMidiPlayback(parsed, 88, true), parsed);
+  const compact = prepareMidiPlayback(parsed, 61, true);
+  assert.equal(compact.notes[0].midi, 45);
+  assert.equal(compact.notes[1].midi, 96);
+  assert.equal(compact.notes[0].velocity, 1 / 127);
+});
+
+test('MIDI expression adds subtle deterministic voicing only to near-uniform performances', () => {
+  const notes = Array.from({ length: 12 }, (_, index) => ({
+    id: index + 1, midi: index % 2 ? 67 : 48, startMs: Math.floor(index / 2) * 250, durationMs: 150,
+    velocity: 0.6, hand: index % 2 ? 'right' as const : 'left' as const,
+  }));
+  const song = { title: 'Flat', bpm: 120, durationMs: 3000, trackCount: 2, notes };
+  const voiced = prepareMidiPlayback(song, 88, true).notes;
+  assert.deepEqual(enhanceMidiDynamics(notes), voiced);
+  assert.equal(prepareMidiPlayback(song, 88, false), song);
+  for (const [index, note] of voiced.entries()) {
+    const { velocity, ...rest } = note;
+    assert.ok(Math.abs(velocity - 0.6) <= 10 / 127);
+    assert.deepEqual({ ...rest, velocity: 0.6 }, notes[index]);
+    if (note.hand === 'right') assert.ok(velocity > voiced[index - 1].velocity);
+  }
+  const expressive = notes.map((note, index) => ({ ...note, velocity: index % 2 ? 0.85 : 0.35 }));
+  assert.equal(enhanceMidiDynamics(expressive), expressive);
+  const invalid = notes.map((note, index) => ({ ...note, velocity: index ? 0.6 : NaN }));
+  assert.equal(enhanceMidiDynamics(invalid), invalid);
+  assert.deepEqual(enhanceMidiDynamics([]), []);
+});
+
 test('evaluateLearningStep identifies waiting keys, upcoming light-up glow, and accompaniment hand', () => {
   const notes = [
     { id: 1, midi: 48, startMs: 1000, durationMs: 500, velocity: 0.7, hand: 'left' as const },
@@ -454,4 +685,3 @@ test('evaluateLearningStep identifies waiting keys, upcoming light-up glow, and 
   assert.deepEqual(bothHands.waitingNotes.map((n) => n.midi), [48, 64]);
   assert.equal(bothHands.autoPlayNotes.length, 0);
 });
-

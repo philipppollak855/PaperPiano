@@ -2,14 +2,15 @@ import React, { useMemo, useRef, useState } from 'react';
 import { Download, FileCode2, FolderArchive, Printer } from 'lucide-react';
 import {
   ARUCO_4X4_50,
-  BLACK_KEYS_61,
-  WHITE_KEYS_61,
+  getKeyboardSpec,
+  midiToNoteName,
+  type KeyboardSize,
 } from '../logic/keyboardGeometry';
 import {
   buildAllTileSvgFiles,
   buildFullPlotterSvg,
   computePrintLayout,
-  KEYBOARD_LENGTH_PRESETS,
+  getKeyboardLengthPresets,
   MAX_KEYBOARD_LENGTH_MM,
   MIN_KEYBOARD_LENGTH_MM,
   type PaperFormat,
@@ -81,6 +82,7 @@ function KeyboardTemplateContent({
     tiles,
     overlapMm,
   } = layout;
+  const { whiteKeys, blackKeys, midiMin, midiMax } = getKeyboardSpec(layout.keyboardSize);
 
   const markerMargin = 4;
   const topMarkerY = kbY;
@@ -104,7 +106,7 @@ function KeyboardTemplateContent({
         fontFamily="sans-serif"
         fill="#0F172A"
       >
-        PaperPiano CV — 61 Tasten (C2–C7) · Klaviatur-Länge: {keyboardLengthMm} mm (Tastenbreite {whiteKeyWidthMm.toFixed(1)} mm)
+        PaperPiano CV — {layout.keyboardSize} Tasten ({midiToNoteName(midiMin)}–{midiToNoteName(midiMax)}) · Klaviatur-Länge: {keyboardLengthMm} mm (Tastenbreite {whiteKeyWidthMm.toFixed(1)} mm)
       </text>
       <text
         x={totalWidthMm / 2}
@@ -134,8 +136,8 @@ function KeyboardTemplateContent({
         strokeWidth="0.9"
       />
 
-      {/* 36 White keys */}
-      {WHITE_KEYS_61.map((key) => {
+      {/* White keys */}
+      {whiteKeys.map((key) => {
         const x = kbX + key.u0 * keyboardLengthMm;
         const w = (key.u1 - key.u0) * keyboardLengthMm;
         return (
@@ -166,8 +168,8 @@ function KeyboardTemplateContent({
         );
       })}
 
-      {/* 25 Black keys */}
-      {BLACK_KEYS_61.map((key) => {
+      {/* Black keys */}
+      {blackKeys.map((key) => {
         const x = kbX + key.u0 * keyboardLengthMm;
         const w = (key.u1 - key.u0) * keyboardLengthMm;
         const h = key.v1 * keyboardHeightMm;
@@ -229,15 +231,22 @@ function KeyboardTemplateContent({
   );
 }
 
-export const PrintableTemplateView: React.FC = () => {
-  const [lengthInput, setLengthInput] = useState<string>('846');
+export const PrintableTemplateView: React.FC<{
+  keyboardSize: KeyboardSize;
+  onKeyboardSizeChange: (size: KeyboardSize) => void;
+}> = ({ keyboardSize, onKeyboardSizeChange }) => {
+  const presets = getKeyboardLengthPresets(keyboardSize);
+  const defaultLength = presets[presets.length - 1].mm;
+  const [lengths, setLengths] = useState<Partial<Record<KeyboardSize, string>>>({});
+  const lengthInput = lengths[keyboardSize] ?? String(defaultLength);
+  const setLengthInput = (length: string) => setLengths((current) => ({ ...current, [keyboardSize]: length }));
   const [paperFormat, setPaperFormat] = useState<PaperFormat>('A4');
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const parsedLength = Number(lengthInput);
   const layout = useMemo(
-    () => computePrintLayout(Number.isFinite(parsedLength) ? parsedLength : 846, paperFormat),
-    [parsedLength, paperFormat]
+    () => computePrintLayout(lengthInput.trim() && Number.isFinite(parsedLength) ? parsedLength : defaultLength, paperFormat, 12, keyboardSize),
+    [lengthInput, parsedLength, defaultLength, paperFormat, keyboardSize]
   );
 
   const handleSelectPreset = (mm: number) => {
@@ -289,7 +298,7 @@ export const PrintableTemplateView: React.FC = () => {
     ]);
     triggerBlobDownload(
       new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' }),
-      `PaperPiano-61Tasten-${layout.keyboardLengthMm}mm-${layout.tiles.length}x${layout.paper.format}-SVG.zip`
+      `PaperPiano-${keyboardSize}Tasten-${layout.keyboardLengthMm}mm-${layout.tiles.length}x${layout.paper.format}-SVG.zip`
     );
   };
 
@@ -311,7 +320,7 @@ export const PrintableTemplateView: React.FC = () => {
     const plotterSvg = buildFullPlotterSvg(layout, innerMarkup);
     triggerBlobDownload(
       new Blob([plotterSvg], { type: 'image/svg+xml;charset=utf-8' }),
-      `PaperPiano-61Tasten-${layout.keyboardLengthMm}mm-Gesamtbahn.svg`
+      `PaperPiano-${keyboardSize}Tasten-${layout.keyboardLengthMm}mm-Gesamtbahn.svg`
     );
   };
 
@@ -327,10 +336,10 @@ export const PrintableTemplateView: React.FC = () => {
                 1:1-Druckvorlage nach Wunsch-Länge (mm)
               </h1>
               <p className="text-xs sm:text-sm text-slate-400">
-                Exakte Millimeter-Ausgabe für 61 Tasten (C2–C7) mit OpenCV ArUco-Markern (IDs 0–3) &amp; automatischer Seitenaufteilung.
+                Exakte Millimeter-Ausgabe für {keyboardSize} Tasten mit OpenCV ArUco-Markern (IDs 0–3) &amp; automatischer Seitenaufteilung.
               </p>
             </div>
-            <div className="flex items-center gap-2.5 shrink-0">
+            <div className="flex flex-wrap items-center gap-2.5">
               <button
                 type="button"
                 onClick={handleDownloadTiledSvgBundle}
@@ -363,6 +372,13 @@ export const PrintableTemplateView: React.FC = () => {
             aria-label="Druckmaße konfigurieren"
             className="studio-glass flex flex-wrap items-center gap-4 rounded-2xl border border-white/[0.08] px-4 py-3.5"
           >
+            <div className="studio-segment" role="group" aria-label="Tastenanzahl der Vorlage">
+              {([61, 88] as const).map((size) => (
+                <button type="button" key={size} aria-pressed={keyboardSize === size} onClick={() => onKeyboardSizeChange(size)}>
+                  {size} Tasten
+                </button>
+              ))}
+            </div>
             <div className="flex items-center gap-2.5">
               <label htmlFor="keyboard-length-mm" className="text-xs font-medium text-slate-200 whitespace-nowrap">
                 Klaviatur-Länge (mm)
@@ -394,7 +410,7 @@ export const PrintableTemplateView: React.FC = () => {
 
             {/* Quick length presets */}
             <div className="flex flex-wrap items-center gap-1.5">
-              {KEYBOARD_LENGTH_PRESETS.map((preset) => {
+              {presets.map((preset) => {
                 const active = layout.keyboardLengthMm === preset.mm;
                 return (
                   <button
@@ -460,7 +476,7 @@ export const PrintableTemplateView: React.FC = () => {
               viewBox={`0 0 ${layout.totalWidthMm} ${layout.totalHeightMm}`}
               className="max-h-[48vh] w-full rounded-xl border border-white/10 bg-white shadow-xl"
               role="img"
-              aria-label={`Druckbare 61-Tasten-Klaviatur mit ${layout.keyboardLengthMm} mm Länge und ArUco-Markern`}
+              aria-label={`Druckbare ${keyboardSize}-Tasten-Klaviatur mit ${layout.keyboardLengthMm} mm Länge und ArUco-Markern`}
             >
               <KeyboardTemplateContent layout={layout} showTileGuides={true} />
             </svg>

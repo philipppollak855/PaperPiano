@@ -1,4 +1,4 @@
-import { hitTestKeyboard61 } from './keyboardGeometry';
+import { hitTestKeyboard, type KeyboardSize } from './keyboardGeometry';
 
 export interface FingertipSample {
   /** Stable fingertip identifier (0..9: 2 hands x landmarks 4, 8, 12, 16, 20) */
@@ -22,6 +22,7 @@ export interface TapEvent {
 }
 
 export interface TapDetectorConfig {
+  keyboardSize: KeyboardSize;
   /** Sensitivity 0.1 (strict) .. 1.0 (sensitive) */
   sensitivity: number;
   /** Debounce hysteresis window in ms (default 40ms per spec 35-45ms) */
@@ -51,6 +52,7 @@ export class HybridTapDetector {
 
   constructor(config?: Partial<TapDetectorConfig>) {
     this.config = {
+      keyboardSize: 61,
       sensitivity: 0.65,
       debounceMs: 40,
       maxPolyphony: 10,
@@ -61,8 +63,10 @@ export class HybridTapDetector {
   }
 
   public updateConfig(partial: Partial<TapDetectorConfig>): TapEvent[] {
+    const prevSize = this.config.keyboardSize;
     const prevSustain = this.config.sustainEnabled;
     this.config = { ...this.config, ...partial };
+    if (prevSize !== this.config.keyboardSize) return this.reset();
     const events: TapEvent[] = [];
 
     if (prevSustain && !this.config.sustainEnabled) {
@@ -117,7 +121,7 @@ export class HybridTapDetector {
     for (const sample of samples) {
       seenIds.add(sample.id);
       const prev = this.fingerStates.get(sample.id);
-      const key = hitTestKeyboard61(sample.u, sample.v);
+      const key = hitTestKeyboard(sample.u, sample.v, this.config.keyboardSize);
 
       if (!prev) {
         this.fingerStates.set(sample.id, {

@@ -1,5 +1,6 @@
 package com.example.paperpiano.vision
 
+import com.example.paperpiano.logic.KeyboardMapper
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.Mat
@@ -33,11 +34,11 @@ data class ArucoUpdateResult(
  * 2) Rahmen-Linien: Misst direkt im Kamerabild alle 4 gedruckten Klaviatur-Außenlinien (oben, unten, links, rechts)
  *    per robustem Median/MAD-Linienfit (ignoriert Hände/Finger auf den Tasten!) und berechnet die exakten Schnittpunkte.
  * 3) Tasten-Linien (Schwarze-Tasten-Gitter): Korreliert das gemessene 2-3-2-3-2-3-Tastenprofil gegen die exakte
- *    61-Tasten-Geometrie für millimetergenaue horizontale Ausrichtung jeder einzelnen Taste.
+ *    aktive Tastengeometrie für die horizontale Ausrichtung.
  * 4) Thread-Sicherheit: Speichert die 3x3-Homography als unveränderliches @Volatile DoubleArray(9) —
  *    kein nativer OpenCV-Mat-Konflikt (kein SIGSEGV!) zwischen Kamera-Thread und MediaPipe-Thread!
  */
-class ArucoHomography {
+class ArucoHomography(initialKeyboardSize: Int = 61) {
     private val dictionary = Objdetect.getPredefinedDictionary(Objdetect.DICT_4X4_50)
     private val detector = ArucoDetector(dictionary, createTunedParameters())
 
@@ -87,14 +88,14 @@ class ArucoHomography {
     private var pendingFlipFrames: Int = 0
     private var lastFlipRequestMs: Long = 0L
 
-    // Precomputed 288-bin ideal black-key darkness mask (8 bins per white key, exact piano offsets)
-    private val idealBlackKeyMask: FloatArray = buildIdealBlackKeyProfile(KEY_PROFILE_BINS)
+    private var profileKeyboardSize = initialKeyboardSize
+    private val blackKeyProfiles = mapOf(61 to buildIdealBlackKeyProfile(61), 88 to buildIdealBlackKeyProfile(88))
 
     companion object {
         private const val MARKER_TO_KB_GAP_RATIO = 0.146f
         private const val MARKER_MEMORY_MS = 20_000L
         private const val FLIP_COOLDOWN_MS = 1_200L
-        private const val KEY_PROFILE_BINS = 288
+        private const val KEY_PROFILE_BINS_PER_WHITE_KEY = 8
     }
 
     init {
@@ -131,6 +132,7 @@ class ArucoHomography {
         pendingFlipFrames = 0
     }
 
+    @Synchronized
     fun updateManualCorners(newCorners: List<Point2f>) {
         if (newCorners.size != 4 || isLocked) return
         corners = newCorners
@@ -138,6 +140,16 @@ class ArucoHomography {
         recomputeFromCorners(newCorners)
     }
 
+    @Synchronized
+    fun updateKeyboardSize(size: Int) {
+        if (size == profileKeyboardSize) return
+        profileKeyboardSize = size
+        smoothKeyShiftU = 0f
+        smoothKeyScaleU = 1f
+        estimatedTiltDeg = estimateCameraTiltDeg(corners)
+    }
+
+    @Synchronized
     fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
             return ArucoUpdateResult(false, emptySet(), 0, linesLocked)
@@ -316,7 +328,7 @@ class ArucoHomography {
         return ArucoUpdateResult(false, visibleIds, validCount, linesLocked, estimatedTiltDeg)
     }
 
-    // ── PRINTED LINE MEASUREMENT (4 Border Lines + 25 Black-Key Column Lines) ──
+    // ── PRINTED LINE MEASUREMENT (4 Border Lines + Black-Key Columns) ──
 
     private data class Line2D(val a: Float, val b: Float, val c: Float) // a*x + b*y + c = 0 (in pixel coords)
 
@@ -378,7 +390,7 @@ class ArucoHomography {
             }
         }
 
-        // Step 3: Measure the 25 printed black-key column lines across v = 0.16..0.42
+        // Step 3: Measure the printed black-key columns.
         val tempH = computeHomographyArrays(refinedQuad)?.first
         if (tempH != null) {
             val keyMatch = measureBlackKeyColumnAlignment(grayBytes, w, h, tempH)
@@ -524,8 +536,7 @@ class ArucoHomography {
     }
 
     /**
-     * Measures the printed 25 black-key vertical columns in the upper keyboard zone (v = 0.16..0.40)
-     * and cross-correlates with the exact 61-key piano pattern to lock key borders dead-center.
+     * Correlates the printed black-key columns with the active keyboard profile.
      */
     private fun measureBlackKeyColumnAlignment(
         gray: ByteArray,
@@ -533,7 +544,8 @@ class ArucoHomography {
         h: Int,
         hMat: DoubleArray,
     ): Pair<Float, Float>? {
-        val bins = KEY_PROFILE_BINS
+        val idealBlackKeyMask = blackKeyProfiles.getValue(profileKeyboardSize)
+        val bins = idealBlackKeyMask.size
         val observed = FloatArray(bins)
         val sampleVs = floatArrayOf(0.16f, 0.28f, 0.40f)
         var meanObs = 0f
@@ -602,27 +614,15 @@ class ArucoHomography {
         return if (bestCorr > 0.46f) Pair(bestShift, bestScale) else null
     }
 
-    private fun buildIdealBlackKeyProfile(bins: Int): FloatArray {
-        val blackSemitones = setOf(1, 3, 6, 8, 10)
-        val blackOffsets = mapOf(1 to -0.05f, 3 to 0.05f, 6 to -0.07f, 8 to 0.0f, 10 to 0.07f)
-        val whiteStep = 1f / 36f
-        val blackHalf = (whiteStep * 0.60f) / 2f
-        val ranges = ArrayList<Pair<Float, Float>>(25)
-        var whiteIdx = 0
-        for (midi in 36..96) {
-            val semi = midi % 12
-            if (semi !in blackSemitones) {
-                whiteIdx++
-            } else {
-                val center = whiteIdx * whiteStep + (blackOffsets[semi] ?: 0f) * whiteStep
-                ranges.add(Pair(center - blackHalf, center + blackHalf))
-            }
-        }
+    private fun buildIdealBlackKeyProfile(keyboardSize: Int): FloatArray {
+        val keys = KeyboardMapper(keyboardSize = keyboardSize).keys
+        val blackKeys = keys.filter { it.isBlack }
+        val bins = keys.count { !it.isBlack } * KEY_PROFILE_BINS_PER_WHITE_KEY
         val arr = FloatArray(bins)
         var sum = 0f
         for (i in 0 until bins) {
             val u = (i + 0.5f) / bins.toFloat()
-            val hit = ranges.any { u in it.first..it.second }
+            val hit = blackKeys.any { u in it.u0..it.u1 }
             arr[i] = if (hit) 1f else 0f
             sum += arr[i]
         }
@@ -726,8 +726,8 @@ class ArucoHomography {
         val avgW = (topW + botW) * 0.5f
         // Taper ratio < 1.0 indicates tilted perspective (further edge looks narrower)
         val taper = min(topW, botW) / max(topW, botW)
-        // Standard 61-key aspect height/width is ~0.18..0.32; strong vertical compression also indicates low angle
-        val aspectTilt = (avgH / avgW.coerceAtLeast(1e-3f) / 0.28f).coerceIn(0.35f, 1.0f)
+        val expectedAspect = if (profileKeyboardSize == 88) 0.28f * 36f / 52f else 0.28f
+        val aspectTilt = (avgH / avgW.coerceAtLeast(1e-3f) / expectedAspect).coerceIn(0.35f, 1.0f)
         val taperTilt = ((taper - 0.58f) / 0.40f).coerceIn(0f, 1f)
         val combined = (taperTilt * 0.65f + aspectTilt * 0.35f).coerceIn(0f, 1f)
         return 25f + combined * 65f // 25° (low oblique) .. 90° (straight top-down)

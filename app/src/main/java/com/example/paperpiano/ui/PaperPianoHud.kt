@@ -90,6 +90,8 @@ fun PaperPianoHud(
     fps: Int,
     latencyMs: Float,
     activeNotesLabel: String,
+    keyboardSize: Int,
+    onSelectKeyboardSize: (Int) -> Unit,
     keys: List<KeySpec>,
     activeMidiNotes: Set<Int>,
     guideLeftNotes: Set<Int> = emptySet(),
@@ -117,6 +119,7 @@ fun PaperPianoHud(
     cameraPreview: @Composable BoxScope.() -> Unit,
 ) {
     var presetMenuOpen by remember { mutableStateOf(false) }
+    var keyboardMenuOpen by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var sf2DialogOpen by remember { mutableStateOf(false) }
     var updateDialogOpen by remember { mutableStateOf(false) }
@@ -136,7 +139,7 @@ fun PaperPianoHud(
     Box(modifier = Modifier.fillMaxSize().background(Color(0xFF090C12))) {
         cameraPreview()
 
-        // 61-key perspective overlay + fingertip markers + smooth 4-corner & whole-board drag calibration
+        // Perspective keyboard overlay and draggable calibration
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
@@ -490,6 +493,29 @@ fun PaperPianoHud(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                Box {
+                    OutlinedButton(
+                        onClick = { keyboardMenuOpen = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    ) {
+                        Text("$keyboardSize Tasten", fontSize = 12.sp, maxLines = 1)
+                    }
+                    DropdownMenu(expanded = keyboardMenuOpen, onDismissRequest = { keyboardMenuOpen = false }) {
+                        for (size in listOf(61, 88)) {
+                            DropdownMenuItem(
+                                text = {
+                                    val range = if (size == 88) "A0–C8" else "C2–C7"
+                                    val prefix = if (size == keyboardSize) "✓ " else ""
+                                    Text("$prefix$size Tasten ($range)")
+                                },
+                                onClick = {
+                                    onSelectKeyboardSize(size)
+                                    keyboardMenuOpen = false
+                                },
+                            )
+                        }
+                    }
+                }
                 FilterChip(
                     selected = isLocked,
                     onClick = onToggleLock,
@@ -1524,4 +1550,3 @@ private fun computeUnitSquareProjective(
         }
     }
 }
-

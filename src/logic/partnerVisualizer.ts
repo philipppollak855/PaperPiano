@@ -36,11 +36,15 @@ export interface VisualSpark {
   color: string;
 }
 
-export type VisualizerThemeId = 'sapphire-gold' | 'concert-amber' | 'aurora-studio';
+export type VisualizerThemeId =
+  | 'sapphire-gold' | 'concert-amber' | 'aurora-studio' | 'cyber-neon'
+  | 'crimson-ember' | 'midnight-violet' | 'rainbow-prism'
+  | 'ivory-daylight' | 'pastel-sky' | 'sakura-blossom' | 'paper-ink';
 
 export interface VisualizerTheme {
   id: VisualizerThemeId;
   label: string;
+  isLight: boolean;
   bgTop: string;
   bgBottom: string;
   leftPrimary: string;
@@ -54,10 +58,26 @@ export interface VisualizerTheme {
   sparkTintRight: string;
 }
 
+function makePalette(
+  id: VisualizerThemeId,
+  label: string,
+  isLight: boolean,
+  [bgTop, bgBottom, leftPrimary, leftEdge, rightPrimary, rightEdge, strikeLine]: readonly string[]
+): VisualizerTheme {
+  return {
+    id, label, isLight, bgTop, bgBottom, leftPrimary, leftEdge, rightPrimary, rightEdge, strikeLine,
+    leftGlow: `${leftPrimary}88`,
+    rightGlow: `${rightPrimary}88`,
+    sparkTintLeft: isLight ? leftPrimary : leftEdge,
+    sparkTintRight: isLight ? rightPrimary : rightEdge,
+  };
+}
+
 export const VISUALIZER_THEMES: Record<VisualizerThemeId, VisualizerTheme> = {
   'sapphire-gold': {
     id: 'sapphire-gold',
     label: 'Rousseau Eis & Saphir',
+    isLight: false,
     bgTop: '#010205',
     bgBottom: '#050811',
     leftPrimary: '#4B82EE',
@@ -73,6 +93,7 @@ export const VISUALIZER_THEMES: Record<VisualizerThemeId, VisualizerTheme> = {
   'concert-amber': {
     id: 'concert-amber',
     label: 'Bernstein & Gold',
+    isLight: false,
     bgTop: '#030201',
     bgBottom: '#0D0804',
     leftPrimary: '#D97706',
@@ -88,6 +109,7 @@ export const VISUALIZER_THEMES: Record<VisualizerThemeId, VisualizerTheme> = {
   'aurora-studio': {
     id: 'aurora-studio',
     label: 'Nordlicht',
+    isLight: false,
     bgTop: '#010406',
     bgBottom: '#041016',
     leftPrimary: '#10B981',
@@ -100,7 +122,118 @@ export const VISUALIZER_THEMES: Record<VisualizerThemeId, VisualizerTheme> = {
     sparkTintLeft: '#6EE7B7',
     sparkTintRight: '#BAE6FD',
   },
+  'cyber-neon': makePalette('cyber-neon', 'Cyber · Magenta & Cyan', false, ['#11051B', '#182349', '#EC4899', '#FFB1F0', '#22D3EE', '#B9F9FF', '#F879FF']),
+  'crimson-ember': makePalette('crimson-ember', 'Glut & Rubin', false, ['#140608', '#3C0C16', '#E11D48', '#FDA4AF', '#FB923C', '#FFEDD5', '#FB7185']),
+  'midnight-violet': makePalette('midnight-violet', 'Amethyst', false, ['#0B0722', '#201044', '#A78BFA', '#DDD6FE', '#D946EF', '#F5D0FE', '#C4B5FD']),
+  'rainbow-prism': makePalette('rainbow-prism', 'Regenbogen · Chroma', false, ['#080918', '#171B36', '#22D3EE', '#A5F3FC', '#F472B6', '#FBCFE8', '#DDD6FE']),
+  'ivory-daylight': makePalette('ivory-daylight', 'Helles Atelier', true, ['#FFFCF5', '#EDE5D6', '#5142A5', '#3D2F81', '#AD5336', '#863D28', '#6D4E85']),
+  'pastel-sky': makePalette('pastel-sky', 'Pastell-Himmel', true, ['#F7FDFF', '#D8EDF7', '#307098', '#245678', '#8262AA', '#684787', '#39687F']),
+  'sakura-blossom': makePalette('sakura-blossom', 'Kirschblüte Hell', true, ['#FFF8FC', '#F8DFEB', '#A62658', '#802045', '#9255A0', '#6E3779', '#9A3C64']),
+  'paper-ink': makePalette('paper-ink', 'Papier & Tusche', true, ['#FAF8F1', '#E8E3D8', '#252A30', '#1D2126', '#536171', '#384654', '#41484B']),
 };
+
+export const VISUALIZER_EFFECTS = {
+  sparks: 'Sternenstaub / Funken',
+  fireworks: 'Feuerwerk',
+  smoke: 'Rauch / Nebel',
+  ripples: 'Schallwellen',
+  flames: 'Flammen / Glut',
+  petals: 'Blüten / Konfetti',
+  beams: 'Lichtstrahlen',
+  none: 'Pur / Minimal',
+} as const;
+
+export type VisualizerEffectId = keyof typeof VISUALIZER_EFFECTS;
+
+export const VISUALIZER_NOTE_STYLES = {
+  glossy: 'Glanz',
+  'neon-outline': 'Neon-Kontur',
+  glass: 'Glas',
+  'flat-minimal': 'Flach / Minimal',
+} as const;
+
+export type VisualizerNoteStyle = keyof typeof VISUALIZER_NOTE_STYLES;
+export const EFFECT_INTENSITY_MIN = 0.3;
+export const EFFECT_INTENSITY_MAX = 1.8;
+
+export function filterVisualizerThemes(light: boolean): VisualizerTheme[] {
+  return Object.values(VISUALIZER_THEMES).filter((palette) => palette.isLight === light);
+}
+
+export function getNoteColors(theme: VisualizerTheme, midi: number, hand: 'left' | 'right') {
+  if (theme.id === 'rainbow-prism') {
+    const hue = (midi % 12) * 30;
+    return { primary: `hsl(${hue} 88% 59%)`, edge: `hsl(${hue} 95% 81%)` };
+  }
+  return hand === 'left'
+    ? { primary: theme.leftPrimary, edge: theme.leftEdge }
+    : { primary: theme.rightPrimary, edge: theme.rightEdge };
+}
+
+export interface StageParticle {
+  effect: Exclude<VisualizerEffectId, 'sparks' | 'none'>;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  lifetime: number;
+  size: number;
+  phase: number;
+  tint: string;
+}
+
+const EFFECT_PROFILES = {
+  fireworks: { count: 22, lifetime: 54, size: 2.4 },
+  smoke: { count: 5, lifetime: 107, size: 21 },
+  ripples: { count: 3, lifetime: 47, size: 17 },
+  flames: { count: 12, lifetime: 40, size: 11 },
+  petals: { count: 9, lifetime: 93, size: 6 },
+  beams: { count: 2, lifetime: 33, size: 13 },
+} as const;
+
+export function createStageBurst(
+  effect: VisualizerEffectId, x: number, y: number, tint: string, velocity: number, intensity: number,
+  random: () => number = Math.random
+): StageParticle[] {
+  if (effect === 'none' || effect === 'sparks' || !Number.isFinite(intensity) || !Number.isFinite(velocity)) return [];
+  const gain = Math.min(EFFECT_INTENSITY_MAX, Math.max(EFFECT_INTENSITY_MIN, intensity));
+  const strength = 0.7 + Math.max(0, Math.min(1, velocity)) * 0.55;
+  const profile = EFFECT_PROFILES[effect];
+  const count = Math.max(1, Math.round(profile.count * gain * strength));
+  return Array.from({ length: count }, (_, index) => {
+    const phase = random() * Math.PI * 2;
+    const angle = (index / count) * Math.PI * 2 + random() * 0.18;
+    const speed = (2 + random() * 4.4) * strength;
+    const stationary = effect === 'ripples' || effect === 'beams';
+    return {
+      effect, x: x + (effect === 'smoke' ? (random() - 0.5) * 16 : 0), y,
+      vx: stationary ? 0 : effect === 'fireworks' ? Math.cos(angle) * speed : (random() - 0.5) * 2,
+      vy: stationary ? 0 : effect === 'fireworks' ? Math.sin(angle) * speed - 3.4 : -speed * (effect === 'smoke' ? 0.23 : 0.64),
+      lifetime: profile.lifetime * (0.8 + random() * 0.4),
+      age: effect === 'ripples' ? -index * 5 : 0,
+      size: profile.size * (0.7 + random() * 0.7) * Math.sqrt(gain),
+      phase, tint,
+    };
+  });
+}
+
+export function advanceStageParticle(particle: StageParticle, dt: number): StageParticle | null {
+  const age = particle.age + dt;
+  if (age >= particle.lifetime) return null;
+  if (age <= 0) return { ...particle, age };
+  const { effect, phase } = particle;
+  const drift = effect === 'smoke' || effect === 'petals' || effect === 'flames'
+    ? Math.sin(age * 0.12 + phase) * (effect === 'petals' ? 1.2 : 0.45) : 0;
+  const gravity = effect === 'fireworks' ? 0.16 : effect === 'petals' ? 0.07 : effect === 'flames' ? -0.035 : 0;
+  return {
+    ...particle, age,
+    x: particle.x + (particle.vx + drift) * dt,
+    y: particle.y + particle.vy * dt,
+    vx: particle.vx * (effect === 'fireworks' ? Math.pow(0.985, dt) : 1),
+    vy: particle.vy + gravity * dt,
+  };
+}
 
 export function serializePartnerMessage(msg: PartnerMessage): string {
   return JSON.stringify(msg);

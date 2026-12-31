@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
-  Download,
   FolderOpen,
   Hand,
   Lock,
@@ -10,12 +9,15 @@ import {
   RotateCcw,
   Unlock,
   Volume2,
+  VolumeX,
   Wifi,
 } from 'lucide-react';
 import {
   BrowserMicMonitor,
   DEFAULT_GM_PRESETS,
+  DYNAMICS_PROFILES,
   WebSoundFontEngine,
+  type DynamicsProfile,
   type InstrumentPreset,
 } from './audio/WebSoundFontEngine';
 import {
@@ -24,8 +26,8 @@ import {
 } from './logic/homography';
 import {
   formatActiveNotes,
-  WHITE_KEYS_61,
-  BLACK_KEYS_61,
+  getKeyboardSpec,
+  type KeyboardSize,
 } from './logic/keyboardGeometry';
 import { HybridTapDetector, type FingertipSample } from './logic/tapDetector';
 import { buildZipArchive } from './logic/zipBuilder';
@@ -59,10 +61,26 @@ import {
 } from './logic/partnerRelay';
 
 type AppTab = 'hud' | 'partner' | 'template' | 'android';
+type UiDesignId = 'atelier-light' | 'midnight-glass' | 'concert-warm' | 'classic-studio';
+
+const KEYBOARD_SIZE_STORAGE_KEY = 'paperpiano_keyboard_size';
+const UI_DESIGNS: Record<UiDesignId, string> = {
+  'atelier-light': 'Atelier · Hell',
+  'midnight-glass': 'Midnight · Glas',
+  'concert-warm': 'Konzert · Holz & Gold',
+  'classic-studio': 'Klassisch · Studio',
+};
+
+const APP_TABS: Record<AppTab, string> = {
+  hud: 'Live',
+  partner: 'Visualizer',
+  template: 'Druckvorlage',
+  android: 'Android',
+};
 
 // Computer keyboard -> MIDI mapping (C4 = 60 .. C5 = 72)
 const KEY_TO_SEMITONE: Record<string, number> = {
-  a: 0, w: 1, s: 2, e: 3, d: 4, f: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14,
+  a: 0, w: 1, x: 2, e: 3, d: 4, c: 5, t: 6, g: 7, y: 8, h: 9, u: 10, j: 11, k: 12, o: 13, l: 14,
 };
 
 // Demo chord progression for simulated 10-fingertip MediaPipe tracking (C - G - Am - F)
@@ -73,12 +91,11 @@ const DEMO_CHORDS: readonly (readonly number[])[] = [
   [41, 48, 60, 65, 69], // F2 + C3 + C4 + F4 + A4
 ];
 
-function midiToCenterUV(midi: number): { u: number; v: number } {
-  const bk = BLACK_KEYS_61.find((k) => k.midi === midi);
-  if (bk) return { u: (bk.u0 + bk.u1) / 2, v: 0.34 };
-  const wk = WHITE_KEYS_61.find((k) => k.midi === midi);
-  if (wk) return { u: (wk.u0 + wk.u1) / 2, v: 0.80 };
-  return { u: 0.5, v: 0.8 };
+function midiToCenterUV(midi: number, size: KeyboardSize): { u: number; v: number } | null {
+  const { keys, midiMin } = getKeyboardSpec(size);
+  const key = keys[midi - midiMin];
+  if (!key) return null;
+  return { u: (key.u0 + key.u1) / 2, v: key.isBlack ? 0.34 : 0.8 };
 }
 
 export default function App() {
@@ -90,6 +107,23 @@ export default function App() {
     return 'hud';
   });
   const [pcAudioEnabled, setPcAudioEnabled] = useState<boolean>(true);
+  const [uiDesign, setUiDesign] = useState<UiDesignId>(() => {
+    try {
+      const saved = localStorage.getItem('paperpiano_ui_design');
+      if (saved && Object.hasOwn(UI_DESIGNS, saved)) return saved as UiDesignId;
+    } catch {
+      // Storage can be unavailable.
+    }
+    return 'atelier-light';
+  });
+  const appRef = useRef<HTMLDivElement>(null);
+  const [keyboardSize, setKeyboardSize] = useState<KeyboardSize>(() => {
+    try {
+      return localStorage.getItem(KEYBOARD_SIZE_STORAGE_KEY) === '88' ? 88 : 61;
+    } catch {
+      return 61;
+    }
+  });
 
   // Audio & Instrument state
   const audioRef = useRef<WebSoundFontEngine | null>(null);
@@ -98,7 +132,7 @@ export default function App() {
   }
   const tapDetectorRef = useRef<HybridTapDetector | null>(null);
   if (!tapDetectorRef.current) {
-    tapDetectorRef.current = new HybridTapDetector({ sensitivity: 0.65, debounceMs: 40 });
+    tapDetectorRef.current = new HybridTapDetector({ sensitivity: 0.65, debounceMs: 40, keyboardSize });
   }
   const micMonitorRef = useRef<BrowserMicMonitor | null>(null);
 
@@ -143,6 +177,8 @@ export default function App() {
   const [sustainEnabled, setSustainEnabled] = useState<boolean>(false);
   const [sensitivity, setSensitivity] = useState<number>(0.65);
   const [masterVolume, setMasterVolume] = useState<number>(0.8);
+  const [dynamicsProfile, setDynamicsProfile] = useState<DynamicsProfile>('natural');
+  const [midiExpression, setMidiExpression] = useState(true);
   const [reverbMix, setReverbMix] = useState<number>(0.2);
 
   // Live telemetry readouts (explicitly requested in Module E)
@@ -283,6 +319,40 @@ export default function App() {
     [triggerNoteOff]
   );
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('paperpiano_ui_design', uiDesign);
+    } catch {
+      // The active design doesn't require storage.
+    }
+  }, [uiDesign]);
+
+  const handleKeyboardSizeChange = (size: KeyboardSize) => {
+    setKeyboardSize(size);
+    try {
+      localStorage.setItem(KEYBOARD_SIZE_STORAGE_KEY, String(size));
+    } catch {
+      // The app still works when storage is unavailable.
+    }
+  };
+
+  useEffect(() => {
+    const syncKeyboardSize = (event: StorageEvent) => {
+      if (event.key === KEYBOARD_SIZE_STORAGE_KEY && event.storageArea === window.localStorage) {
+        setKeyboardSize(event.newValue === '88' ? 88 : 61);
+      }
+    };
+    window.addEventListener('storage', syncKeyboardSize);
+    return () => window.removeEventListener('storage', syncKeyboardSize);
+  }, []);
+
+  useEffect(() => {
+    const detector = tapDetectorRef.current;
+    if (detector?.getConfig().keyboardSize === keyboardSize) return;
+    for (const event of detector?.updateConfig({ keyboardSize }) ?? []) triggerNoteOff(event.midi);
+    for (const pointerId of pointerNotesRef.current.keys()) handlePointerNoteOff(pointerId);
+  }, [keyboardSize, handlePointerNoteOff, triggerNoteOff]);
+
   // Sync preset, volume, reverb, sustain, sensitivity
   const handleSelectPreset = (id: string) => {
     setSelectedPresetId(id);
@@ -319,13 +389,32 @@ export default function App() {
 
   const handleVolumeChange = (val: number) => {
     setMasterVolume(val);
-    audioRef.current?.setMasterVolume(val);
   };
+
+  const handleTogglePcAudio = () => setPcAudioEnabled((enabled) => !enabled);
+
+  useEffect(() => {
+    audioRef.current?.setMasterVolume(pcAudioEnabled ? masterVolume : 0);
+  }, [masterVolume, pcAudioEnabled]);
 
   const handleReverbChange = (val: number) => {
     setReverbMix(val);
     audioRef.current?.setReverbMix(val);
   };
+
+  const handleDynamicsChange = (profile: DynamicsProfile) => {
+    setDynamicsProfile(profile);
+    audioRef.current?.setDynamicsProfile(profile);
+  };
+
+  const dynamicsControl = (
+    <label className="inline-flex items-center gap-2 text-xs">
+      Dynamik
+      <select className="studio-chip" value={dynamicsProfile} onChange={(event) => handleDynamicsChange(event.target.value as DynamicsProfile)}>
+        {Object.entries(DYNAMICS_PROFILES).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+      </select>
+    </label>
+  );
 
   const handleToggleLock = () => {
     setIsLocked((prev) => {
@@ -731,20 +820,26 @@ export default function App() {
     e.target.value = '';
   };
 
-  // Computer keyboard playing (A..L = C4..D5, Space = Sustain)
+  // Computer keyboard playing and studio shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (activeTab !== 'hud' && activeTab !== 'partner') return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
-      if (e.repeat) return;
+      if (e.target instanceof Element && e.target.closest('input, select, textarea, [contenteditable], [role="dialog"]')) return;
+      if (e.defaultPrevented || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.isComposing) return;
 
-      if (e.code === 'Space') {
+      const key = e.key.toLowerCase();
+      if (key === 's') {
         e.preventDefault();
         handleToggleSustain();
         return;
       }
+      if (key === 'f') {
+        const transition = document.fullscreenElement ? document.exitFullscreen() : appRef.current?.requestFullscreen?.();
+        void transition?.catch(() => showNotice('Vollbild ist in diesem Browser nicht verfügbar.'));
+        return;
+      }
 
-      const semi = KEY_TO_SEMITONE[e.key.toLowerCase()];
+      const semi = KEY_TO_SEMITONE[key];
       if (semi !== undefined) {
         const midi = 60 + semi;
         keyboardHeldRef.current.set(e.key.toLowerCase(), midi);
@@ -783,7 +878,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [activeTab, handleToggleSustain, triggerNoteOn, triggerNoteOff]);
+  }, [activeTab, handleToggleSustain, showNotice, triggerNoteOn, triggerNoteOff]);
 
   // Simulated 2-hand MediaPipe landmark playback driven through HybridTapDetector
   useEffect(() => {
@@ -811,7 +906,9 @@ export default function App() {
       const visualTips: VisualFingertip[] = [];
 
       chord.forEach((midi, idx) => {
-        const { u, v } = midiToCenterUV(midi);
+        const center = midiToCenterUV(midi, keyboardSize);
+        if (!center) return;
+        const { u, v } = center;
         const stagger = idx * 0.04;
         const localPhase = phase - stagger;
         let z = 0.42;
@@ -840,7 +937,7 @@ export default function App() {
     }, 33);
 
     return () => window.clearInterval(interval);
-  }, [demoHandsActive, micPeakLevel, triggerNoteOn, triggerNoteOff]);
+  }, [demoHandsActive, keyboardSize, micPeakLevel, triggerNoteOn, triggerNoteOff]);
 
   // ZIP export of the complete native Android project
   const handleDownloadAndroidZip = useCallback(() => {
@@ -863,9 +960,9 @@ export default function App() {
   const activeNotesLabel = useMemo(() => formatActiveNotes(activeNotes), [activeNotes]);
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#04060B] text-slate-100">
+    <div ref={appRef} data-ui-theme={uiDesign} className="studio-app flex h-dvh w-full flex-col overflow-hidden">
       {/* Sleek Modern Studio Header (Brand — Glass Segmented Nav — Primary Action) */}
-      <header className="no-print studio-glass flex h-14 shrink-0 items-center justify-between gap-2 sm:gap-6 border-b border-white/[0.08] px-3 sm:px-6">
+      <header className="no-print studio-header">
         <div className="flex items-center gap-2.5 shrink-0">
           {/* Geometric miniature piano keys brand emblem */}
           <div
@@ -880,83 +977,54 @@ export default function App() {
               <rect x="11.2" y="3" width="3.2" height="8.5" rx="0.8" fill="#38BDF8" />
             </svg>
           </div>
-          <span className="text-xs sm:text-[15px] font-bold tracking-tight text-white whitespace-nowrap">
-            PaperPiano <span className="font-mono text-sky-400 font-semibold">CV</span>
+          <span className="studio-wordmark">
+            PaperPiano <span>CV</span>
           </span>
         </div>
 
-        <nav
-          className="inline-flex items-center gap-0.5 sm:gap-1 rounded-xl bg-white/[0.04] border border-white/[0.08] p-1 text-[11px] sm:text-xs font-medium"
-          aria-label="Hauptnavigation"
-        >
-          <button
-            type="button"
-            onClick={() => setActiveTab('hud')}
-            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'hud'
-                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
-            }`}
-          >
-            <span className="hidden sm:inline">Live-HUD</span>
-            <span className="sm:hidden">HUD</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('partner')}
-            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'partner'
-                ? 'bg-gradient-to-r from-sky-400/25 to-blue-500/25 text-sky-100 border border-sky-400/30 shadow-[0_0_14px_rgba(56,189,248,0.18)]'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
-            }`}
-          >
-            <span className="hidden sm:inline">Partner-PC</span>
-            <span className="sm:hidden">Partner</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('template')}
-            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'template'
-                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
-            }`}
-          >
-            <span className="hidden sm:inline">Druckvorlage (mm)</span>
-            <span className="sm:hidden">Druck</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('android')}
-            className={`rounded-lg px-2.5 sm:px-3.5 py-1.5 transition-all whitespace-nowrap shrink-0 ${
-              activeTab === 'android'
-                ? 'bg-white/[0.12] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.15)]'
-                : 'text-slate-400 hover:text-slate-100 hover:bg-white/[0.04]'
-            }`}
-          >
-            <span className="hidden sm:inline">Android-Projekt</span>
-            <span className="sm:hidden">Android</span>
-          </button>
+        <nav className="studio-segment studio-nav" aria-label="Hauptnavigation">
+          {(Object.keys(APP_TABS) as AppTab[]).map((tab) => (
+            <button key={tab} type="button" aria-current={activeTab === tab ? 'page' : undefined} onClick={() => setActiveTab(tab)}>
+              {APP_TABS[tab]}
+            </button>
+          ))}
         </nav>
 
-        <button
-          type="button"
-          onClick={handleDownloadAndroidZip}
-          className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-3 sm:px-4 py-1.5 sm:py-2 text-[11px] sm:text-xs font-semibold text-slate-950 shadow-[0_0_20px_rgba(56,189,248,0.25)] hover:brightness-110 transition-all whitespace-nowrap shrink-0"
-        >
-          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Android-ZIP</span>
-          <span className="sm:hidden">ZIP</span>
-        </button>
+        <div className="studio-header-actions">
+          <div className="studio-segment" role="group" aria-label="Tastenanzahl">
+            {([61, 88] as const).map((size) => (
+              <button type="button" key={size} aria-pressed={keyboardSize === size} onClick={() => handleKeyboardSizeChange(size)}>
+                {size} Tasten
+              </button>
+            ))}
+          </div>
+          <label className="studio-design-picker">
+            <span className="sr-only">UI-Design</span>
+            <select value={uiDesign} onChange={(e) => setUiDesign(e.target.value as UiDesignId)}>
+              {Object.entries(UI_DESIGNS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+            </select>
+          </label>
+          {(activeTab === 'hud' || activeTab === 'partner') && (
+            <button type="button" className="studio-chip" title="Audio" aria-label="Audio" aria-pressed={pcAudioEnabled} onClick={handleTogglePcAudio}>
+              {pcAudioEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            </button>
+          )}
+          {(activeTab === 'hud' || activeTab === 'partner') && (
+            <button type="button" className="studio-chip" title="Sustain (S)" aria-pressed={sustainEnabled} onClick={handleToggleSustain}>
+              Sustain
+            </button>
+          )}
+        </div>
       </header>
 
       {/* Main Content Area */}
       {activeTab === 'hud' && (
         <main className="flex flex-1 min-h-0 flex-col overflow-hidden">
-          {/* Modern Studio Glass Control Ribbon */}
+          <details className="studio-drawer studio-hud-drawer">
+            <summary className="studio-chip">Instrument &amp; Kamera</summary>
           <section
             aria-label="Instrumenten- und Tracking-Steuerung"
-            className="studio-glass flex flex-wrap xl:flex-nowrap items-center gap-1.5 border-b border-white/[0.07] px-3 sm:px-5 py-2"
+            className="studio-glass studio-drawer-panel flex flex-wrap items-center gap-2 p-3"
           >
             {/* Instrument dropdown & SF2 Library */}
             <div className="flex items-center gap-1.5 shrink-0">
@@ -1093,19 +1161,6 @@ export default function App() {
 
             <button
               type="button"
-              onClick={handleToggleSustain}
-              aria-pressed={sustainEnabled}
-              className={`h-8 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
-                sustainEnabled
-                  ? 'border-sky-400/50 bg-sky-400/15 text-sky-100'
-                  : 'border-white/[0.08] bg-white/[0.04] text-slate-200 hover:bg-white/[0.08]'
-              }`}
-            >
-              Sustain
-            </button>
-
-            <button
-              type="button"
               onClick={() => setDemoHandsActive((v) => !v)}
               aria-pressed={demoHandsActive}
               className={`inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-all whitespace-nowrap shrink-0 ${
@@ -1178,6 +1233,7 @@ export default function App() {
               </span>
             </div>
           </section>
+          </details>
 
           {/* Optional inline status notice banner */}
           {statusNotice && (
@@ -1191,6 +1247,7 @@ export default function App() {
 
           {/* Fullscreen Landscape Camera / Studio PaperPiano Canvas */}
           <LiveCameraStage
+            keyboardSize={keyboardSize}
             cameraMode={cameraMode}
             ultraWideZoom={ultraWideZoom}
             focusAeLocked={focusAeLocked}
@@ -1209,6 +1266,7 @@ export default function App() {
           {/* Sleek Studio Bottom Audio Bar */}
           <footer className="studio-glass flex flex-wrap items-center justify-between gap-4 border-t border-white/[0.07] px-5 py-2 text-xs text-slate-400">
             <div className="flex flex-wrap items-center gap-5">
+              {dynamicsControl}
               <div className="flex items-center gap-2.5">
                 <Volume2 className="h-3.5 w-3.5 text-sky-300" aria-hidden="true" />
                 <label htmlFor="volume-slider" className="text-[11px] text-slate-400">
@@ -1267,7 +1325,7 @@ export default function App() {
               </span>
               <span className="hidden sm:inline text-slate-600" aria-hidden="true">·</span>
               <span className="hidden sm:inline">
-                Tasten anklicken oder Tastatur A–L · Leertaste = Sustain
+                Tasten anklicken oder A W X E D C T G Y H U J K O L spielen · S: Sustain · F: Vollbild
               </span>
             </div>
           </footer>
@@ -1276,6 +1334,10 @@ export default function App() {
 
       {activeTab === 'partner' && (
         <PartnerVisualizerView
+          keyboardSize={keyboardSize}
+          dynamicsControl={dynamicsControl}
+          midiExpression={midiExpression}
+          onToggleMidiExpression={() => setMidiExpression((value) => !value)}
           presets={presets}
           selectedPresetId={selectedPresetId}
           onSelectPreset={handleSelectPreset}
@@ -1288,7 +1350,7 @@ export default function App() {
           sustainEnabled={sustainEnabled}
           onToggleSustain={handleToggleSustain}
           pcAudioEnabled={pcAudioEnabled}
-          onTogglePcAudio={() => setPcAudioEnabled((v) => !v)}
+          onTogglePcAudio={handleTogglePcAudio}
           masterVolume={masterVolume}
           onMasterVolumeChange={handleVolumeChange}
           reverbMix={reverbMix}
@@ -1300,7 +1362,7 @@ export default function App() {
         />
       )}
 
-      {activeTab === 'template' && <PrintableTemplateView />}
+      {activeTab === 'template' && <PrintableTemplateView keyboardSize={keyboardSize} onKeyboardSizeChange={handleKeyboardSizeChange} />}
 
       {activeTab === 'android' && (
         <AndroidProjectExplorer onDownloadZip={handleDownloadAndroidZip} />
