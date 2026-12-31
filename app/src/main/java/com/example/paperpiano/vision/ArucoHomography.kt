@@ -119,14 +119,14 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
     private fun createTunedParameters(): DetectorParameters {
         return DetectorParameters().apply {
-            set_minMarkerPerimeterRate(0.008)
+            set_minMarkerPerimeterRate(0.005)
             set_maxMarkerPerimeterRate(4.0)
             set_adaptiveThreshWinSizeMin(3)
             set_adaptiveThreshWinSizeMax(39)
             set_adaptiveThreshWinSizeStep(6)
             set_adaptiveThreshConstant(7.0)
-            set_polygonalApproxAccuracyRate(0.05)
-            set_minCornerDistanceRate(0.012)
+            set_polygonalApproxAccuracyRate(0.025)
+            set_minCornerDistanceRate(0.008)
             set_perspectiveRemovePixelPerCell(8)
             set_perspectiveRemoveIgnoredMarginPerCell(0.25)
             set_minDistanceToBorder(1)
@@ -163,6 +163,16 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     }
 
     @Synchronized
+    fun reorient(flipX: Boolean, flipY: Boolean) {
+        if (!flipX && !flipY) return
+        resetMemory()
+        val next = if (hasCalibratedQuad) {
+            corners.map { Point2f(if (flipX) 1f - it.x else it.x, if (flipY) 1f - it.y else it.y) }
+        } else DEFAULT_CORNERS
+        if (recomputeFromCorners(next)) corners = next
+    }
+
+    @Synchronized
     fun updateManualCorners(newCorners: List<Point2f>) {
         if (newCorners.size != 4 || isLocked || !recomputeFromCorners(newCorners)) return
         resetMemory()
@@ -178,7 +188,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
     }
 
     @Synchronized
-    fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int): ArucoUpdateResult {
+    fun detectAndUpdate(grayMat: Mat, frameWidth: Int, frameHeight: Int, reflected: Boolean): ArucoUpdateResult {
         if (frameWidth <= 0 || frameHeight <= 0 || grayMat.empty()) {
             clearPendingCandidate()
             return ArucoUpdateResult(false, emptySet(), 0, linesLocked, estimatedTiltDeg)
@@ -196,7 +206,8 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                     if (id !in 0..3 || id in detections) continue
                     detections[id] = List(4) { index ->
                         val xy = detectedCorners[i].get(0, index)
-                        Point2f((xy[0] / frameWidth).toFloat(), (xy[1] / frameHeight).toFloat())
+                        val x = if (reflected) frameWidth - 1 - xy[0] else xy[0]
+                        Point2f((x / frameWidth).toFloat(), (xy[1] / frameHeight).toFloat())
                     }
                 }
             } finally {
@@ -204,19 +215,25 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
                 detectedCorners.forEach { it.release() }
             }
         }
+        val decodeImage = if (reflected) Mat() else grayMat
         try {
-            detect(grayMat)
-        } catch (_: Exception) {
-        }
-        if (detections.size < 4) {
-            val normalized = Mat()
+            if (reflected) Core.flip(grayMat, decodeImage, 1)
             try {
-                localContrast.apply(grayMat, normalized)
-                detect(normalized)
+                detect(decodeImage)
             } catch (_: Exception) {
-            } finally {
-                normalized.release()
             }
+            if (detections.size < 4) {
+                val normalized = Mat()
+                try {
+                    localContrast.apply(decodeImage, normalized)
+                    detect(normalized)
+                } catch (_: Exception) {
+                } finally {
+                    normalized.release()
+                }
+            }
+        } finally {
+            if (reflected) decodeImage.release()
         }
 
         val nowMs = System.currentTimeMillis()
@@ -279,10 +296,19 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
 
         val wantFlipX = (markerQuad[0].x + markerQuad[3].x) > (markerQuad[1].x + markerQuad[2].x)
         val wantFlipY = (markerQuad[0].y + markerQuad[1].y) > (markerQuad[2].y + markerQuad[3].y)
-        val (measuredQuad, measuredLinesOk) = if (!wantFlipX && !wantFlipY) {
-            refineWithPrintedLines(grayMat, frameWidth, frameHeight, markerQuad)
-        } else {
-            Pair(markerQuad, false)
+        fun upright(point: Point2f) = Point2f(
+            if (wantFlipX) 1f - point.x else point.x,
+            if (wantFlipY) 1f - point.y else point.y,
+        )
+        val refinementImage = if (wantFlipX || wantFlipY) Mat() else grayMat
+        val (measuredQuad, measuredLinesOk) = try {
+            if (refinementImage !== grayMat) {
+                Core.flip(grayMat, refinementImage, if (!wantFlipY) 1 else if (wantFlipX) -1 else 0)
+            }
+            val (quad, matched) = refineWithPrintedLines(refinementImage, frameWidth, frameHeight, markerQuad.map(::upright))
+            Pair(quad.map(::upright), matched)
+        } finally {
+            if (refinementImage !== grayMat) refinementImage.release()
         }
         val nextOffsets = if (measuredLinesOk) {
             List(4) { i ->
@@ -293,7 +319,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         } else {
             refinementOffsets
         }
-        val corrected = if (nextOffsets != null && !wantFlipX && !wantFlipY) {
+        val corrected = if (nextOffsets != null) {
             List(4) { i -> Point2f(markerQuad[i].x + nextOffsets[i].x, markerQuad[i].y + nextOffsets[i].y) }
         } else {
             markerQuad
@@ -495,7 +521,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         val dx = pEnd.x - pStart.x
         val dy = pEnd.y - pStart.y
         val len = hypot(dx, dy)
-        if (len < 30f) return null
+        if (len < 16f) return null
 
         val ux = dx / len
         val uy = dy / len
@@ -607,27 +633,41 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         val idealBlackKeyMask = blackKeyProfiles.getValue(profileKeyboardSize)
         val bins = idealBlackKeyMask.size
         val observed = FloatArray(bins)
-        val sampleVs = floatArrayOf(0.16f, 0.28f, 0.40f)
+        val blackBand = floatArrayOf(0.18f, 0.31f, 0.45f)
+        val whiteBand = floatArrayOf(0.70f, 0.79f, 0.88f)
+        fun sampleBand(u: Float, rows: FloatArray): Float? {
+            var sum = 0f
+            for (v in rows) {
+                val p = projectWithH(hMat, u, v) ?: return null
+                val x = p.x * w - 0.5f
+                val y = p.y * h - 0.5f
+                if (x < 0f || x >= w - 1 || y < 0f || y >= h - 1) return null
+                val ix = x.toInt()
+                val iy = y.toInt()
+                val dx = x - ix
+                val dy = y - iy
+                val i = iy * w + ix
+                val a = gray[i].toInt() and 255
+                val b = gray[i + 1].toInt() and 255
+                val c = gray[i + w].toInt() and 255
+                val d = gray[i + w + 1].toInt() and 255
+                sum += (a + (b - a) * dx) * (1f - dy) + (c + (d - c) * dx) * dy
+            }
+            return sum / rows.size
+        }
         var meanObs = 0f
+        var validBins = 0
 
         for (i in 0 until bins) {
             val u = (i + 0.5f) / bins.toFloat()
-            var lumSum = 0f
-            var valid = 0
-            for (v in sampleVs) {
-                val p = projectWithH(hMat, u, v) ?: continue
-                val px = (p.x * w).roundToInt()
-                val py = (p.y * h).roundToInt()
-                if (px in 0 until w && py in 0 until h) {
-                    lumSum += (gray[py * w + px].toInt() and 0xFF)
-                    valid++
-                }
-            }
-            // Invert luminance so black keys = high positive signal
-            val darkness = if (valid > 0) 1f - (lumSum / (valid * 255f)) else 0f
-            observed[i] = darkness
-            meanObs += darkness
+            val upper = sampleBand(u, blackBand) ?: continue
+            val lower = sampleBand(u, whiteBand) ?: continue
+            val contrast = (lower - upper) / max(48f, lower + upper)
+            observed[i] = contrast
+            meanObs += contrast
+            validBins++
         }
+        if (validBins < bins * 0.85f) return null
         meanObs /= bins
 
         var varObs = 0f
@@ -721,7 +761,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
         if (q.size != 4 || q.any { !it.x.isFinite() || !it.y.isFinite() }) return false
         val edges = List(4) { i -> hypot(q[i].x - q[(i + 1) % 4].x, q[i].y - q[(i + 1) % 4].y) }
         val span = edges.maxOrNull()!!
-        if (span < 0.02f || edges.minOrNull()!! < span * 0.02f) return false
+        if (span < 0.02f || edges.minOrNull()!! < span * 0.01f) return false
         if (min(edges[0], edges[2]) < max(edges[0], edges[2]) * 0.16f) return false
         var sign = 0f
         var signedArea2 = 0f
@@ -734,7 +774,7 @@ class ArucoHomography(initialKeyboardSize: Int = 61) {
             signedArea2 += a.x * b.y - b.x * a.y
             if (sign == 0f) sign = cross else if (sign * cross < 0f) return false
         }
-        return abs(signedArea2) >= span * span * 0.02f
+        return abs(signedArea2) >= span * span * 0.015f
     }
 
     private fun computeHomographyArrays(quad: List<Point2f>): Pair<DoubleArray, DoubleArray>? {

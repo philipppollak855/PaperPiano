@@ -25,6 +25,8 @@ import {
   applyHomography,
   projectFingertipToKeyboard,
   isValidConvexQuad,
+  mapPreviewPoint,
+  mirrorPreviewPoint,
   DEFAULT_NORMALIZED_QUAD,
   type QuadCorners,
 } from './homography';
@@ -65,6 +67,52 @@ import {
   parseMidiFile,
   prepareMidiPlayback,
 } from './midiParser';
+
+test('shallow remote calibration accepts convex strips and rejects crossing or collapsed corners', () => {
+  const strip: QuadCorners = [
+    { x: 0.17, y: 0.48 }, { x: 0.77, y: 0.48 },
+    { x: 0.85, y: 0.50 }, { x: 0.15, y: 0.50 },
+  ];
+  for (const [flipX, flipY] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const mirror = (point: QuadCorners[number]) => mirrorPreviewPoint(point, flipX, flipY);
+    const quad: QuadCorners = [mirror(strip[0]), mirror(strip[1]), mirror(strip[2]), mirror(strip[3])];
+    assert.ok(isValidConvexQuad(quad));
+    assert.ok(computeUnitToQuadHomography(quad));
+  }
+  assert.equal(isValidConvexQuad([strip[0], strip[2], strip[1], strip[3]]), false);
+  assert.equal(isValidConvexQuad([strip[0], strip[1], strip[1], strip[0]]), false);
+});
+
+test('zoomed mouse edits round-trip through every preview orientation', () => {
+  const point = { x: 0.25, y: 0.375 };
+  const view = { x: 0.125, y: 0.25, zoom: 2 };
+  for (const [flipX, flipY, expected] of [
+    [false, false, { x: 0.25, y: 0.25 }],
+    [true, false, { x: 1.25, y: 0.25 }],
+    [false, true, { x: 0.25, y: 0.75 }],
+    [true, true, { x: 1.25, y: 0.75 }],
+  ] as const) {
+    const display = mapPreviewPoint(mirrorPreviewPoint(point, flipX, flipY), view);
+    assert.deepEqual(display, expected);
+    assert.deepEqual(mirrorPreviewPoint(mapPreviewPoint(display, view, true), flipX, flipY), point);
+  }
+});
+
+test('calibration relay preserves the captured frame orientation or falls back for older phones', () => {
+  const corners = [[0.1, 0.2], [0.9, 0.2], [0.9, 0.8], [0.1, 0.8]];
+  const parseState = (snapshot: Record<string, unknown>) =>
+    parseRelayEnvelope(JSON.stringify({ type: 'calibState', corners, mirrorX: true, ...snapshot }), 'pc');
+  const fresh = parseState({ snapshotJpg: 'abc', snapshotMirrorX: false, snapshotMirrorY: true });
+  assert.ok(fresh?.kind === 'calibState');
+  assert.deepEqual([fresh.payload.snapshotJpg, fresh.payload.snapshotMirrorX, fresh.payload.snapshotMirrorY], ['abc', false, true]);
+  const legacy = parseState({ snapshotJpg: 'abc' });
+  assert.ok(legacy?.kind === 'calibState');
+  assert.deepEqual([legacy.payload.snapshotMirrorX, legacy.payload.snapshotMirrorY], [true, false]);
+  const empty = parseState({ snapshotJpg: '' });
+  assert.ok(empty?.kind === 'calibState');
+  assert.equal(empty.payload.snapshotJpg, undefined);
+  assert.equal(parseState({ corners: [[0.1, 'invalid'], ...corners.slice(1)] }), null);
+});
 
 test('remote calibration grid prefers the phone layout and falls back to local or default size', () => {
   const envelope = parseRelayEnvelope(JSON.stringify({
